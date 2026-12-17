@@ -1,0 +1,1681 @@
+-- MAKIA  /  ORBIT     5.0.0     |     Aimware CS2  /  Panorama
+-- Standalone redesign of the supplied 4.1 studio.  Lua 5.1+ and ES5 syntax.
+-- Unload older HUD scripts first. Open a map, then the Aimware menu for a cursor.
+-- F7 toggles the studio. Hold F7 for 1.2s to recover a closed or off-screen studio.
+-- F9 switches between the original HUD and your edits, even with the studio closed.
+local function start()
+    local floor, min, max, abs = math.floor, math.min, math.max, math.abs
+    local function clamp(x,l,h) return max(l,min(h,x)) end
+    local function round(x) return floor(x+0.5) end
+    local function finite(x) return type(x)=="number" and x==x and abs(x)<math.huge end
+    local function yes(x) return x==true or x==1 or x=="1" or x=="true" end
+    local function copy(t) local a={} for k,v in pairs(t) do a[k]=v end return a end
+    local function log(s) if print then pcall(print,"[MAKIA 5] "..s) end end
+    local function member(obj,k)
+        if not obj then return end
+        local ok,v=pcall(function() return obj[k] end)
+        if ok then return v end
+    end
+    local function call(obj,k,...)
+        local f=member(obj,k)
+        if type(f)=="function" then return pcall(f,obj,...) end
+        return false
+    end
+    if not (callbacks and type(callbacks.Register)=="function") then
+        log("Draw / Unload callback API unavailable. Nothing changed.")
+        return
+    end
+    local host=panorama and type(panorama.RunScript)=="function"
+    local ui={open=true,page=1,now=0,dead=false,fonts={},motion={},slots={},
+        past={},future={},showHint=0}
+    local net={status=host and "Looking for the HUD" or "Preview only / no panorama.RunScript",
+        phase=host and "WAITING" or "PREVIEW", mode="boot",nextFull=0,nextPulse=0,fail=0,rest=0}
+    local clock={}
+    local function advance()
+        local dt
+        local function visit(i,f)
+            if type(f)~="function" then return end
+            local ok,x=pcall(f)
+            if ok and finite(x) then
+                local old=clock[i]; clock[i]=x
+                if old and x>old and not dt then dt=min(x-old,0.5) end
+            end
+        end
+        visit(1,globals and globals.RealTime)
+        visit(2,common and common.Time)
+        if not dt and globals and type(globals.FrameTime)=="function" then
+            local ok,x=pcall(globals.FrameTime)
+            if ok and finite(x) and x>0 then dt=min(x,0.1) end
+        end
+        ui.dt=dt or 1/120
+        ui.now=ui.now+ui.dt
+        return ui.now
+    end
+    local function flash(s,sec)
+        ui.note=s; ui.expire=ui.now+(sec or 2.8)
+    end
+    local function status(phase,s,loud)
+        if loud and s~=net.status then log(s) end
+        net.phase,net.status=phase,s
+    end
+
+    -- The schema drives validation, both UIs, undo and the profile file format.
+    -- Enumerations in Lua are 1-based. No arbitrary user string reaches JavaScript.
+    local palettes={
+        {"Orbit",       "#B49AFF","#63D9FF","#161A34"},
+        {"Polar",       "#A3D8FF","#74B6FF","#102135"},
+        {"Sakura",      "#FF94CF","#C4A2FF","#2A192E"},
+        {"Jade",        "#66E7B8","#7ADFE8","#0B2828"},
+        {"Solar",       "#FF9860","#FFDB7A","#2A1F19"},
+        {"Pearl",       "#F1F5FF","#B9CDDF","#161E2A"},
+        {"Midnight",    "#A6CFFF","#72B9F5","#18202C"},
+        {"Prism",       "#C6A7FF","#71D9FF","#1B203A"},
+        {"Graphite",    "#A7B5CA","#E1E9F6","#141A22"},
+        {"Ember",       "#FFC28B","#F6D88F","#272027"},
+        {"Modern",      "#8CCBFF","#F2C66D","#101827"},
+        {"Carbon",      "#68E1F7","#A6B8FF","#0D1724"},
+        {"Crimson",     "#FF8296","#FFD07A","#24151D"},
+        {"Aurora",      "#B495FF","#63D8FF","#12182F"},
+        {"Lagoon",      "#45E5CD","#6F94FF","#0B2032"},
+        {"Candy",       "#FC87B3","#72EEEA","#25192F"}
+    }
+    local modules={
+        {"radar","Radar"}, {"score","Score & timer"}, {"avatars","Portraits"},
+        {"feed","Kill feed"}, {"chat","Chat"}, {"vitals","Health & ammo"},
+        {"money","Money"}, {"slots","Inventory"}, {"alerts","Alerts & actions"}, {"buy","Buy menu"}
+    }
+    local defaults,limits,choices,labels,order={},{},{},{},{}
+    local function register(k,label,value,lo,hi)
+        defaults[k]=value; labels[k]=label; order[#order+1]=k
+        if type(lo)=="table" then choices[k]=lo; limits[k]={1,#lo}
+        elseif lo then limits[k]={lo,hi} end
+    end
+    local names={}
+    for i,p in ipairs(palettes) do names[i]=p[1] end
+    register("theme","Palette",1,names)
+    register("surface","Finish",1,{"Gradient","Solid","Minimal"})
+    register("opacity","Opacity",82,10,96)
+    register("radius","Corner radius",14,0,24)
+    register("edge","Outline",2,0,4)
+    register("glow","Glow",9,0,18)
+    register("contrast","Accent mix",72,0,100)
+    register("pills","Pill corners",true)
+    register("team","Team colors",true)
+    register("accents","Accent labels",true)
+    register("rings","Icon rings",true)
+    register("icon","Icon frame",2,{"Fine","Halo","Bold","Frosted"})
+    register("slotstyle","Slot shape",1,{"Orbit","Capsule","Tile"})
+    register("compact","Horizontal slots",true)
+    register("chips","Chat & feed chips",true)
+    register("badges","Feed initials",true)
+    register("duo","Two-tone edges",true)
+    register("lite","Slim vitals",true)
+    register("ticks","Radar inner ring",true)
+    register("flat","Single-row score",true)
+    register("floating","Floating chat input",true)
+    register("motion","Studio animation",true)
+    register("custom","Custom accents",false)
+    for i,k in ipairs({"r1","g1","b1","r2","g2","b2"}) do
+        register(k,({"Red A","Green A","Blue A","Red B","Green B","Blue B"})[i],
+            ({180,154,255,99,217,255})[i],0,255)
+    end
+    for _,m in ipairs(modules) do
+        register(m[1],m[2],true); register(m[1].."Alpha",m[2].." intensity",100,20,125)
+    end
+    register("rate","Refresh",1,{"Adaptive","Eco","Manual"})
+    register("shortcut","Studio key",1,{"F7","F8","Insert","Hold F7 only"})
+    register("keymap","Key codes",1,{"Auto F keys","Aimware list","Windows VK"})
+    register("zoom","Window scale",2,{"85%","100%","115%","130%"})
+    register("guard","Aimware menu guard",true)
+    register("quick","F9 toggles the HUD",true)
+    local function normal(k,v)
+        if type(defaults[k])=="boolean" then return yes(v) end
+        v=tonumber(v)
+        if not finite(v) then return defaults[k] end
+        return clamp(round(v),limits[k][1],limits[k][2])
+    end
+    local d=copy(defaults)
+    local profiles={
+        {"Orbit",1,1,82,14,2,9,72,true,2,1,true,true},
+        {"Modern",11,1,88,13,2,6,76,true,2,2,true,false},
+        {"Midnight",7,2,88,12,1,0,62,true,1,2,false,true},
+        {"Prism",8,1,86,15,2,15,89,true,3,1,true,true},
+        {"Graphite",9,3,72,8,1,0,40,false,1,3,false,true},
+        {"Aurora",14,1,78,14,2,8,66,false,4,3,true,false}
+    }
+    local function rgb(h) return tonumber(h:sub(2,3),16),tonumber(h:sub(4,5),16),tonumber(h:sub(6,7),16) end
+    local function hex(r,g,b) return string.format("#%02X%02X%02X",round(r),round(g),round(b)) end
+    local function palette()
+        local p=palettes[d.theme]
+        if d.custom then return hex(d.r1,d.g1,d.b1),hex(d.r2,d.g2,d.b2),p[4] end
+        return p[2],p[3],p[4]
+    end
+    local function syncColors()
+        d.r1,d.g1,d.b1=rgb(palettes[d.theme][2]); d.r2,d.g2,d.b2=rgb(palettes[d.theme][3])
+    end
+    local function remember(t,v)
+        if #t>=32 then table.remove(t,1) end
+        t[#t+1]=copy(v)
+    end
+    local function changed()
+        net.dirty=true; net.wake=ui.now+0.08
+        ui.arm=nil
+        if ui.sync then ui.sync() end
+    end
+    local function checkpoint() remember(ui.past,d);ui.future={} end
+    local function set(k,v,continuous)
+        v=normal(k,v)
+        if v==d[k] and not (k=="theme" and d.custom) then return end
+        if not continuous then checkpoint() end
+        d[k]=v
+        if k=="theme" then d.custom=false;syncColors()
+        elseif k:match("^[rgb][12]$") then d.custom=true end
+        if k=="zoom" then ui.cx=nil end
+        changed()
+    end
+    local function undo(back)
+        local src,dst=back and ui.past or ui.future,back and ui.future or ui.past
+        if #src==0 then return flash("No more changes") end
+        remember(dst,d);d=table.remove(src);changed()
+        flash(back and "Undid change" or "Redid change",1.3)
+    end
+    local function preset(i)
+        local p=profiles[i]; checkpoint()
+        for j,k in ipairs({"theme","surface","opacity","radius","edge","glow","contrast","pills","icon","slotstyle","compact","lite"}) do
+            d[k]=p[j+1]
+        end
+        for _,k in ipairs({"accents","team","rings","chips","badges","duo","ticks","custom","flat","floating"}) do d[k]=defaults[k] end
+        if i==3 or i==5 then d.flat=false;d.floating=false end
+        for _,m in ipairs(modules) do d[m[1].."Alpha"]=100 end
+        syncColors();changed();flash(p[1].." preset / module switches kept")
+    end
+    local function confirm(k,msg)
+        if ui.arm==k and ui.now<(ui.armedUntil or 0) then ui.arm=nil;return true end
+        ui.arm=k; ui.armedUntil=ui.now+3; flash(msg,3);return false
+    end
+    local function reset()
+        if not confirm("reset","Click Reset again to restore defaults") then return end
+        checkpoint();d=copy(defaults);ui.cx=nil;changed();flash("Defaults restored / Undo is available")
+    end
+    -- Fixed-width schema with numeric values, an exact field count and a checksum.
+    local function checksum(t)
+        local n=7
+        for i=1,#t do n=(n*131+t:byte(i))%10000019 end
+        return tostring(n)
+    end
+    local function encode(t)
+        local a={}
+        for _,k in ipairs(order) do
+            local v=t[k]
+            a[#a+1]=type(v)=="boolean" and (v and "1" or "0") or tostring(v)
+        end
+        local body=table.concat(a,",")
+        return "MKO5a|"..body.."|"..checksum(body)
+    end
+    local function decode(s)
+        if type(s)~="string" or #s>1500 then return end
+        local body,sum=s:match("^MKO5a|([%d,]+)|(%d+)%s*$")
+        if not body or checksum(body)~=sum then return end
+        local a,n={},0
+        for num in body:gmatch("%d+") do
+            n=n+1
+            local k=order[n];if not k then return end
+            a[k]=normal(k,num)
+        end
+        if n==#order and encode(a)=="MKO5a|"..body.."|"..sum then return a end
+    end
+    local function slotPath(letter) return "makia_orbit_v5_"..letter..".txt" end
+    local function readDisk(letter)
+        if file and type(file.Read)=="function" then
+            local ok,s=pcall(file.Read,slotPath(letter))
+            if ok and type(s)=="string" and #s>0 then return s end
+        end
+    end
+    local function slot(letter,save)
+        if save then
+            local raw=encode(d)
+            if (ui.slots[letter] or readDisk(letter)) and
+                not confirm("save"..letter,"Click Save again to replace slot "..letter) then return end
+            ui.slots[letter]={raw=raw,persisted=false}
+            if file and type(file.Write)=="function" and type(file.Read)=="function" then
+                local ok,ret=pcall(file.Write,slotPath(letter),raw)
+                if ok and ret~=false then
+                    local verify=decode(readDisk(letter))
+                    if verify and encode(verify)==raw then
+                        ui.slots[letter].persisted=true;return flash("Saved and verified / slot "..letter)
+                    end
+                end
+            end
+            return flash("Slot "..letter.." in memory / disk save unverified",4)
+        end
+        local x=ui.slots[letter];local s=x and x.raw or readDisk(letter)
+        if not s then return flash("Slot "..letter.." is empty or unavailable") end
+        local t=decode(s)
+        if not t then return flash("Invalid profile / kept current settings") end
+        checkpoint();d=t;ui.cx=nil;changed();flash("Loaded slot "..letter)
+    end
+    local enabled=true
+    local function action(mode)
+        if ui.dead then return end
+        if mode=="off" then enabled=false;net.rest=0;net.dirty=false
+        elseif mode=="apply" then enabled=true;net.fail=0; net.rest=0
+        elseif mode=="report" and not enabled then return flash("Apply the HUD before a panel report") end
+        net.mode=mode;ui.note=nil;ui.reportUntil=nil
+        if ui.sync then ui.sync() end
+    end
+
+    -- Panorama is called through two ES5 closures. The long factory is transferred
+    -- only for installation, explicit repair, and the periodic map-change fallback.
+    local factory=[==[
+function makeOrbit(root) {
+"use strict";
+var has=Object.prototype.hasOwnProperty, cfg, a, b, ink, ct, tt, light, isEco;
+var entries=[], ownNodes=[], index=typeof Map==="function" ? new Map() : null;
+var regions={}, names=["Radar","Score","Portraits","Feed","Chat","Vitals","Money","Slots","Alerts","Buy"];
+var revision=0;
+var hits=[], active=-1, epoch=0, frame=0, dead=false, writes, rejects, errors, failed, deferred, touched;
+var api={version:500,signature:""}, noBrush=false;
+function good(p) { try{return !!p && (!p.IsValid || p.IsValid());}catch(e){return false;} }
+function find(p,k) {
+if(!good(p))return null;
+try{var n=p.id===k?p:p.FindChildTraverse(k);return good(n)?n:null;}catch(e){return null;}
+}
+function region(k) {
+if(!good(regions[k]))regions[k]=find(root,k);
+return regions[k];
+}
+function cls(p,k,fn,cap) {
+if(!good(p))return;
+try {
+var list=p.FindChildrenWithClassTraverse(k)||[];
+for(var i=0;i<list.length && i<(cap||32);i++)if(good(list[i])){
+try{fn(list[i]);}catch(e2){errors++;}
+}
+} catch(e){ errors++; }
+}
+function hasClass(p,k){try{return p.BHasClass(k);}catch(e){return false;}}
+function limit(n,l,h){return Math.max(l,Math.min(h,n));}
+function byte(n){return ("0"+limit(Math.round(n),0,255).toString(16)).slice(-2);}
+function alpha(color,p){return color+byte(p*255/100);}
+function mix(l,r,v){
+var s="#";
+for(var j=1;j<=5;j+=2)s+=byte(parseInt(l.substr(j,2),16)*(1-v)+parseInt(r.substr(j,2),16)*v);
+return s;
+}
+function grad(l,r){return "gradient( linear, 0% 0%, 100% 100%, from( "+l+" ), to( "+r+" ) )";}
+function shade(x,y,t){
+if(cfg.surface===3)return alpha(ink,t*0.62);
+if(cfg.surface===2||isEco)return alpha(ink,t);
+return grad(alpha(mix(ink,x,0.09+cfg.contrast*0.0022),t),alpha(mix(ink,y,0.04+cfg.contrast*0.00065),t));
+}
+function power(){return limit(cfg.opacity*cfg.level[active]/100,2,98);}
+function corners(pill){return cfg.radius===0?"0px":pill && cfg.pills?"32px":cfg.radius+"px";}
+function halo(col,n) {
+if(!cfg.glow || isEco || cfg.surface===3)return null;
+return alpha(col,power()*0.52)+" 0px 0px "+Math.max(1,Math.round(cfg.glow*n))+"px 0px";
+}
+function rim(x,y,r,w,n,f){
+var t=power()*n*(0.55+cfg.contrast*0.005);
+var o={borderRadius:r,border:w+"px solid "+alpha(x,t),boxShadow:halo(x,f)};
+if(w && cfg.duo && !isEco && x!==y && !noBrush)o.borderBrush=grad(alpha(x,t),alpha(y,t));
+return o;
+}
+function card(x,y,pill,f){
+var o=rim(x,y,corners(pill),cfg.edge,0.82,0.48);
+o.backgroundColor=shade(x,y,power()*(f||1));return o;
+}
+function icon(x,y,focus){
+var o=rim(x,y,"50%",cfg.icon===3?3:cfg.icon===1?1:2,focus?1.17:0.76,cfg.icon===3?1:0.64);
+if(cfg.icon===1)o.boxShadow=null;
+if(cfg.icon===4){o.border="1px solid "+alpha("#F3F9FF",power()*0.74);o.borderBrush=null;o.boxShadow=halo(x,0.32);}
+return o;
+}
+function read(p,k) {
+var v=p.style[k];
+if(v===undefined||v===null)return "";
+var s=String(v);
+if(/^\[object |^function |^(undefined|null)$/.test(s))throw "opaque";
+return s;
+}
+function lookup(p){
+var rec,i;
+if(index)rec=index.get(p);
+else for(i=entries.length-1;i>=0;--i)if(entries[i].p===p){rec=entries[i];break;}
+if(!rec && entries.length<512){
+rec={p:p,fields:{}};entries.push(rec);if(index)index.set(p,rec);
+}
+return rec;
+}
+function paint(p,styles) {
+if(!good(p))return;
+var rec=lookup(p),k,stamp,cur,old,val,after,ok=false;
+if(!rec){errors++;return;}
+for(k in styles)if(has.call(styles,k) && styles[k]!==null){
+stamp=rec.fields[k];val=String(styles[k]);
+try{
+cur=read(p,k);
+if(stamp && cur===stamp.out && val===stamp.want){
+if(!stamp.retry){stamp.epoch=epoch;ok=true;continue;}
+if(stamp.revision===revision){
+stamp.epoch=epoch;rejects++;if(!cur)deferred++;continue;
+}
+}
+old=stamp && cur===stamp.out?stamp.base:cur;
+if(!stamp && cur===val){ok=true;continue;}
+p.style[k]=val;
+stamp={base:old,out:val,want:val,epoch:epoch,group:active,retry:false,revision:revision};
+rec.fields[k]=stamp;
+after=read(p,k);stamp.out=after;
+if(after===cur && after!==val){
+rejects++;stamp.retry=true;
+if(!after)deferred++;
+}else{ok=true;writes++;}
+}catch(e){if(k==="borderBrush"){rejects++;noBrush=true;}else errors++;}
+}
+if(ok)touched++;
+}
+function release(p,k,s){
+var v;
+try {v=read(p,k);if(v!==s.out)return true;}catch(e){return false;}
+try{p.style[k]=s.base;if(read(p,k)===s.base)return true;}catch(e1){}
+if(s.base==="")try{p.style[k]=null;if(read(p,k)==="")return true;}catch(e2){}
+try{s.out=read(p,k);s.retry=true;}catch(e3){}
+return false;
+}
+function clean(all,undo){
+var i,k,r,s;
+for(i=entries.length-1;i>=0;i--){
+r=entries[i];
+if(good(r.p)){
+for(k in r.fields)if(has.call(r.fields,k)){
+s=r.fields[k];
+if(undo || ((all || s.group===3 || s.group===7) && s.epoch!==epoch)){
+if(release(r.p,k,s))delete r.fields[k];else failed++;
+}
+}
+if(Object.keys(r.fields).length)continue;
+}
+if(index)index.delete(r.p);
+entries.splice(i,1);
+}
+for(i=ownNodes.length-1;i>=0;i--){
+r=ownNodes[i];
+if(good(r.p)){
+if(!undo && (r.epoch===epoch || (!all && r.group!==3 && r.group!==7)))continue;
+try{r.p.DeleteAsync(0);}catch(e){failed++;continue;}
+}
+ownNodes.splice(i,1);
+}
+}
+function ornament(parent,tag,kind,styles,txt,before){
+if(!good(parent)||!$.CreatePanel)return;
+var r,p,i,k;
+for(i=0;i<ownNodes.length;i++){
+r=ownNodes[i];
+if(r.parent===parent && r.tag===tag && good(r.p)){p=r.p;break;}
+}
+try{
+if(!p){
+if(ownNodes.length>=64)return;
+p=$.CreatePanel(kind,parent,"");
+if(!good(p))return;
+r={p:p,parent:parent,tag:tag,group:active,values:{}};ownNodes.push(r);
+p.hittest=false;p.hittestchildren=false;
+if(before && parent.MoveChildBefore)parent.MoveChildBefore(p,before);
+}
+r.epoch=epoch;
+if(txt!==null && r.txt!==txt){p.text=txt;r.txt=txt;}
+for(k in styles)if(has.call(styles,k) && r.values[k]!==styles[k]){
+p.style[k]=styles[k];r.values[k]=styles[k];
+}
+touched++;
+}catch(e){errors++;}
+}
+function batch(n,p,fn){
+hits[n]=0; if(!cfg.on[n] || !good(p))return;
+active=n;touched=0;
+try{fn(p);}catch(e){errors++;}
+hits[n]=touched;
+}
+function paintClass(p,k,style,cap){cls(p,k,function(v){paint(v,style);},cap);}
+function radar(p) {
+var ring=find(p,"Radar__Round--Border"),square=find(p,"Radar__Square--Border");
+var o=rim(a,b,"50%",cfg.edge,1.25,1.15);
+if(cfg.duo)o.washColor="#FFFFFF";
+paint(ring,o);
+paint(square,rim(b,a,corners(false),cfg.edge,1.1,0.8));
+if(cfg.ticks && cfg.edge && ring)ornament(ring,"inner","Panel",{
+width:"97%",height:"97%",horizontalAlign:"center",verticalAlign:"center",
+borderRadius:"50%",border:"1px solid "+alpha(b,power()*0.39)
+},null);
+if(cfg.accents)paint(find(p,"DashboardLabel"),{washColor:cfg.team?tt:b});
+}
+function score(p){
+var container=find(p,"ScoreAndTimeAndBomb"),wrap=find(p,"ScoreAndTime");
+var clock=find(p,"GameTime"),points=find(p,"GameScore");
+var flat=cfg.flat && good(container) && good(wrap) && good(clock) && good(points);
+if(flat){
+paint(container,{width:"184px"});
+paint(wrap,{flowChildren:"none",height:"40px"});
+paint(clock,{width:"84px",horizontalAlign:"center",verticalAlign:"center"});
+paint(points,{flowChildren:"none",height:"100%",marginTop:"0px"});
+paintClass(p,"GameScore__BGL",{horizontalAlign:"left",verticalAlign:"center"},1);
+paintClass(p,"GameScore__BGR",{horizontalAlign:"right",verticalAlign:"center"},1);
+paint(find(p,"BombStatus"),{width:"84px",horizontalAlign:"center"});
+paint(find(p,"PlayerCount"),{width:"92px",y:"43px",height:"27px"});
+paintClass(p,"playercount--left",{marginTop:"4px"},1);
+paintClass(p,"playercount--right",{marginTop:"4px"},1);
+}
+paint(wrap||container,card(a,b,flat,0.82));
+paintClass(p,"GameScore__BGL",{borderRadius:corners(true),backgroundColor:alpha(ct,power()*0.52)},1);
+paintClass(p,"GameScore__BGR",{borderRadius:corners(true),backgroundColor:alpha(tt,power()*0.52)},1);
+paint(find(p,"PlayerCount"),{borderRadius:corners(true),backgroundColor:shade(b,a,power()*0.68)});
+if(cfg.accents){paint(find(p,"ScoreCT"),{color:ct});paint(find(p,"ScoreT"),{color:tt});}
+}
+function portraits(p){
+var round=cfg.rings?"50%":corners(false);
+paintClass(p,"AvatarL_BG",{borderRadius:round},24);
+paintClass(p,"avatarl__imagebg",{borderRadius:round,height:cfg.rings?"54px":null},24);
+function side(q,x,y){
+if(!q)return;
+paintClass(q,"AvatarL__Internal",cfg.rings?icon(x,y,true):{borderRadius:round},24);
+}
+var left=find(p,"TeamLargeCT"),right=find(p,"TeamLargeT");
+if(left || right){side(left,ct,b);side(right,tt,a);side(find(p,"TeamAll"),a,b);}
+else side(p,a,b);
+paintClass(p,"AvatarR__Internal",cfg.rings?icon(tt,a,true):{borderRadius:round},24);
+}
+function badge(content,label,first,x,tag){
+if(!label||!cfg.badges||!content||!content.MoveChildBefore)return;
+var letter="",m;
+try{m=String(label.text||"").replace(/<[^>]*>/g,"").match(/[A-Za-z0-9\u0400-\u04ff\u0600-\u06ff\u4e00-\u9fff]/);if(m)letter=m[0].toUpperCase();}catch(e){}
+if(!letter)return;
+ornament(content,tag,"Label",{width:"20px",height:"20px",verticalAlign:"center",textAlign:"center",
+color:"#0B1322",fontSize:"15px",fontWeight:"bold",borderRadius:"50%",
+backgroundColor:alpha(x,power()*1.2),marginLeft:"3px",marginRight:"3px"},letter,first);
+}
+function feed(p){
+cls(p,"DeathNotice",function(row){
+var fg=find(row,"Attacker"),victim=find(row,"Victim");
+var content=null;
+cls(row,"DeathNoticeContent",function(v){content=v;},1);
+paintClass(row,"DeathNoticeBG",{backgroundColor:shade(a,b,power()),borderRadius:corners(true)},1);
+paintClass(row,"DeathNoticeBGBorder",rim(a,b,corners(true),cfg.edge,1,0.50),1);
+if(cfg.chips){
+paint(fg,{backgroundColor:alpha(a,power()*0.16),borderRadius:corners(true)});
+paint(victim,{backgroundColor:alpha(b,power()*0.16),borderRadius:corners(true)});
+}
+badge(content,fg,fg,a,"first");badge(content,victim,null,b,"last");
+},24);
+}
+function chat(p){
+paint(find(p,"ChatBGPanel"),{borderRadius:corners(false),backgroundColor:alpha(ink,cfg.floating?0:power()*0.28)});
+if(cfg.floating && good(find(p,"ChatTextEntryBox")) && good(find(p,"ChatTextEntry"))){
+paint(find(p,"ChatHistory"),{height:"295px"});
+paint(find(p,"ChatTextEntry"),{width:"388px",height:"44px",horizontalAlign:"center",marginTop:"16px"});
+paint(find(p,"ChatTextEntryBox"),{width:"283px"});
+}
+paint(find(p,"ChatHistoryBG"),card(a,b,false,1));
+paint(find(p,"ChatHistoryText"),{borderRadius:corners(false),backgroundColor:alpha(ink,power()*0.24)});
+paint(find(p,"ChatTextEntryBG"),card(b,a,true,1));
+paint(find(p,"ChatSendButton"),{borderRadius:corners(true),backgroundColor:alpha(b,power()*(cfg.chips?0.35:0.15))});
+if(cfg.chips){
+paint(find(p,"ChatTextEntryBox"),{borderRadius:corners(true),backgroundColor:alpha(a,power()*0.12)});
+paintClass(p,"ChatPlayerName",{borderRadius:corners(true),backgroundColor:alpha(b,power()*0.2)});
+paintClass(p,"ChatTeamLabel",{borderRadius:corners(true),backgroundColor:alpha(a,power()*0.2)});
+if(cfg.rings)paintClass(p,"ChatAvatar",icon(a,b,false));
+}
+}
+function vitals(p){
+if(!cfg.lite){
+paint(find(p,"hud-HA-main"),card(b,a,true,0.68));
+paint(find(p,"hud-WPN-main"),card(a,b,true,0.68));
+} else {
+paintClass(p,"hud-HA-health",{borderRadius:corners(true),backgroundColor:shade(b,a,power()*0.48)},2);
+paintClass(p,"hud-WPN-ammo",{borderRadius:corners(true),backgroundColor:shade(a,b,power()*0.36)},2);
+}
+if(cfg.rings){
+paintClass(p,"hud-HA-icon-outline-container",icon(b,a,false),2);
+paintClass(p,"hud-HA-ammo-mode-icon_container",icon(a,b,false),2);
+}
+paint(find(p,"JsCenterCircle"),rim(a,b,"50%",cfg.edge,1.1,0.88));
+paintClass(p,"hud-HA-center__circle",{backgroundColor:shade(a,b,power()*0.56)},1);
+}
+function money(p){paint(find(p,"MoneyBG"),card(b,a,true,0.68));}
+function inventory(p) {
+var list=find(p,"weapon-selection-list"), dock=cfg.compact && good(list);
+var shape=cfg.slotstyle===1?"50%":cfg.slotstyle===2?"32px":Math.min(cfg.radius,10)+"px";
+if(dock){
+var vw=Number(root.actuallayoutwidth||0)/(Number(root.actualuiscale_x)||1);
+var aux=find(p,"id-weapon-selection-list__always-on-container");
+if(vw>=1650 && good(aux)){
+paintClass(p,"weapon-selection-classic",{flowChildren:"left",verticalAlign:"bottom"},1);
+paint(aux,{width:"316px",verticalAlign:"bottom"});
+}
+paint(list,{flowChildren:"right",verticalAlign:"bottom",horizontalAlign:"right"});
+paintClass(list,"weapon-row",{width:"fit-children",marginRight:"4px",verticalAlign:"bottom"},12);
+paintClass(list,"weapon-row-horiz-container",{width:"fit-children"},12);
+paintClass(list,"weapon-row-horiz-container-inner",{width:"fit-children",marginRight:"3px"},12);
+paintClass(list,"weapon-selection-item",{marginLeft:"0px",paddingLeft:"0px"},20);
+paintClass(list,"weapon-selection-item-icon-main",{
+width:cfg.slotstyle===2?"78px":"54px",height:"54px",marginRight:"0px",padding:"5px",transformOrigin:"50% 50%"
+},20);
+paintClass(list,"weapon-selection-item-name",{marginTop:"2px",marginRight:"2px"},20);
+paintClass(list,"weapon-selection-item-name-text",{backgroundColor:alpha(ink,power()*0.8),borderRadius:corners(true)},20);
+}
+cls(p,"weapon-selection-item",function(item){
+var selected=hasClass(item,"weapon-selection-item--selected");
+var x=selected?a:b,y=selected?b:a;
+var o=cfg.rings?icon(x,y,selected):{borderRadius:corners(false)};
+if(cfg.rings)o.borderRadius=shape;
+o.backgroundColor=selected?shade(x,y,power()):alpha(ink,power()*0.64);
+paintClass(item,"weapon-selection-item-icon",o,2);
+},24);
+if(!dock)paintClass(p,"weapon-row-background",card(a,b,false,0.37),12);
+if(cfg.accents)paintClass(p,"weapon-row-number",{color:b},16);
+}
+function alerts(p){
+paintClass(p,"alert-bar-bg",card(b,a,true,0.85),3);
+var bar=region("HudProgressBar");
+paintClass(bar,"hud-progress-bar-circle-background",{backgroundColor:shade(a,b,power()),borderRadius:"50%"},1);
+paintClass(bar,"hud-progress-bar-info",{backgroundColor:alpha(ink,power()*0.54),borderRadius:corners(false)},1);
+}
+function buy(p){
+paintClass(p,"buymenu__category__column__header",card(a,b,false,0.69),8);
+paintClass(p,"buymenu-category",{backgroundColor:alpha(ink,power()*0.43),borderRadius:corners(false)},8);
+paintClass(p,"buymenu__ground-weapons",{backgroundColor:alpha(ink,power()*0.6),borderRadius:corners(false)},1);
+}
+function summary(){
+var ok=0,count=0,missing=[],detail=[];
+for(var i=0;i<names.length;i++)if(cfg.on[i]){
+count++; if(hits[i])ok++;else missing.push(names[i]);
+detail.push(names[i]+" "+(hits[i]||0));
+}
+return "MKO|OK|"+ok+"/"+count+"|"+entries.length+"|"+writes+"|"+errors+"|"+rejects+"|"+failed+
+"|"+(missing.join(", ")||"-")+"|"+(detail.join("  ")||"No enabled modules")+"|"+deferred;
+}
+api.scan=function(full){
+if(dead||!good(root))return "MKO|MISS";
+frame++;epoch++;writes=0;rejects=0;errors=0;failed=0;deferred=0;
+full=full || frame%(isEco?4:8)===0;
+if(full){
+regions={};
+if(cfg.on[0])batch(0,region("HudRadar"),radar);
+if(cfg.on[1])batch(1,region("HudTeamCounter"),score);
+if(cfg.on[2])batch(2,region("HudTeamCounter"),portraits);
+if(cfg.on[4])batch(4,region("HudChat"),chat);
+if(cfg.on[5])batch(5,region("jsHudHealthArmorAmmoMore")||region("HudHealthArmorAmmo"),vitals);
+if(cfg.on[6])batch(6,region("HudMoney"),money);
+if(cfg.on[8])batch(8,region("HudAlerts")||region("HudProgressBar"),alerts);
+if(cfg.on[9])batch(9,region("BuyMenu"),buy);
+}
+if(cfg.on[3])batch(3,region("HudDeathNotice"),feed);
+if(cfg.on[7])batch(7,region("HudWeaponSelection"),inventory);
+clean(full,false);
+return summary();
+};
+api.configure=function(c,s) {
+cfg=c;a=c.a;b=c.b;ink=c.ink;ct=c.team?"#9EDAFF":b;tt=c.team?"#FFD883":a;
+isEco=c.eco;dead=false;frame=0;hits=[];api.signature=s;revision++;
+return api.scan(true);
+};
+api.undo=function(){
+dead=true;failed=0;clean(true,true);regions={};api.signature="";return failed;
+};
+return api;
+}
+]==]
+    local bridge=[==[
+(function(op,c,signature,show,make) {
+"use strict";
+var key="__makia_orbit_500", ctx=null, hud=null, bag=null, ctrl=null, top=null;
+function valid(p){try{return !!p && (!p.IsValid || p.IsValid());}catch(e){return false;}}
+function find(p,id){try{var child=p.FindChildTraverse(id);return valid(child)?child:null;}catch(e){return null;}}
+function get(p,id){try{return p&&p[id];}catch(e){return null;}}
+function store(k,v){
+try{if(bag)bag[k]=v;}catch(e){}
+try{hud[k]=v;}catch(e){}
+return get(bag,k)===v || get(hud,k)===v;
+}
+function reply(s){
+if(!show)return s;
+var fields=s.split("|"),msg=fields.slice(1).join(" / "),host=valid(hud)?hud:ctx;
+if(fields[1]==="OK"){
+msg=fields[2]+" modules    "+fields[3]+" panels    "+fields[4]+" changes    "+fields[5]+" errors    "+
+fields[6]+" unverified    "+fields[7]+" restore errors";
+if(op==="report")msg+="\n"+fields[9];
+if(fields[8]!=="-")msg+="\nNo target now / "+fields[8];
+}else if(fields[1]==="OFF")msg=fields[2]==="0"?"Original styles requested / no reported errors":"Restore issues / "+fields[2]+" properties pending";
+else if(fields[1]==="WAIT")msg="HUD unavailable / enter a map and apply";
+else if(fields[1]==="OLD")msg="Previous MAKIA restore failed / unload it and reload the map";
+try{$.Msg("[MAKIA 5] "+msg);}catch(e){}
+if(valid(host)&&$.CreatePanel){
+var t=null;
+try{
+t=$.CreatePanel("Label",host,"");t.hittest=false;t.hittestchildren=false;
+t.text="MAKIA     /     "+msg;
+var z=t.style;
+z.horizontalAlign="center";z.verticalAlign="top";z.marginTop="95px";z.zIndex="120";
+z.color="#E4F5FF";z.fontSize="15px";z.backgroundColor="#111529F5";
+z.padding="8px 14px";z.borderRadius="8px";z.border="1px solid #8BBAF888";
+}catch(e){}
+try{if(t)t.DeleteAsync(op==="report"?6:2.6);}catch(e){}
+}
+return s;
+}
+try{
+ctx=$.GetContextPanel();top=ctx;
+for(var depth=0;valid(top)&&depth<48;depth++){
+if(top.id==="Hud"||top.id==="CSGOHud"||top.paneltype==="CSGOHud"){hud=top;break;}
+var parent=top.GetParent?top.GetParent():null;
+if(!valid(parent)||top===parent)break;
+top=parent;
+}
+if(!valid(hud)&&valid(top)){
+hud=find(top,"Hud")||find(top,"CSGOHud");
+if(!valid(hud)&&(find(top,"HudRadar")||find(top,"HudTeamCounter")||find(top,"jsHudHealthArmorAmmoMore")))hud=top;
+}
+if(!valid(hud))return reply("MKO|WAIT");
+try{bag=hud.Data?hud.Data():null;}catch(e){}
+ctrl=get(bag,key)||get(hud,key);
+if(op==="off"){
+var failed=ctrl?ctrl.undo():0;
+if(ctrl&&!failed)store(key,null);
+return reply("MKO|OFF|"+failed);
+}
+if(!ctrl){
+if(!make)return reply("MKO|MISS");
+var old=["__makia_native_hud_400","__makia_native_hud_300","__makia_native_hud_104"];
+for(var i=0;i<old.length;i++){
+var prev=get(bag,old[i])||get(hud,old[i]);
+if(prev && typeof prev.undo==="function"){
+if(prev.undo())return reply("MKO|OLD");
+store(old[i],null);
+}
+}
+ctrl=make(hud);
+if(!store(key,ctrl))return reply("MKO|STORE");
+}
+if(ctrl.version!==500)return reply("MKO|VERSION");
+if(op==="tick")return ctrl.scan(false);
+if(signature!==ctrl.signature||op==="apply"||op==="boot"||op==="report")return reply(ctrl.configure(c,signature));
+return reply(ctrl.scan(true));
+}catch(e){
+try{if(show)$.Msg("[MAKIA] Panorama operation failed: "+String(e));}catch(x){}
+return reply("MKO|ERROR");
+}
+})
+]==]
+    local function bit(v) return v and "1" or "0" end
+    local function payload()
+        local a,b,ink=palette()
+        local props={'a:"'..a..'"','b:"'..b..'"','ink:"'..ink..'"',"eco:"..bit(d.rate==2)}
+        for _,k in ipairs({"surface","opacity","radius","edge","glow","contrast","pills","team","accents",
+                "rings","icon","slotstyle","compact","chips","badges","duo","lite","ticks","flat","floating"}) do
+            props[#props+1]=k..":"..(type(d[k])=="number" and tostring(d[k]) or bit(d[k]))
+        end
+        local on,level={},{}
+        for _,m in ipairs(modules) do
+            on[#on+1]=bit(d[m[1]]);level[#level+1]=tostring(d[m[1].."Alpha"])
+        end
+        return "{"..table.concat(props,",")..",on:["..table.concat(on,",").."],level:["..table.concat(level,",").."]}"
+    end
+    local function command(op,body,show,install)
+        local signature=body and body:gsub("[^%w,]","") or ""
+        return bridge.."('"..op.."',"..(body or "null")..",'"..signature.."',"..bit(show)..","..
+            (install and factory or "null")..");"
+    end
+    -- Pulse walks the context ancestors, where the installer stores its controller.
+    -- A missing controller triggers a full scan. Anonymous HUD roots are supported.
+    local pulse=[==[
+(function(){
+    try{
+        var p=$.GetContextPanel(),k="__makia_orbit_500";
+        function get(n){
+            if(!n)return null;
+            var b=null,s=null;
+            try{if(n.Data)b=n.Data();}catch(e){}
+            try{s=(b&&b[k])||n[k];}catch(e){}
+            return s;
+        }
+        for(var i=0;p && i<48;i++){
+            var c=get(p);
+            if(c&&c.version===500)return c.scan(false);
+            var u=p.GetParent?p.GetParent():null;
+            if(!u||u===p)break;
+            p=u;
+        }
+        if(p&&p.FindChildTraverse){
+            var h=get(p.FindChildTraverse("Hud"))||get(p.FindChildTraverse("CSGOHud"));
+            if(h&&h.version===500)return h.scan(false);
+        }
+    }catch(e){return "MKO|ERROR";}
+    return "MKO|MISS";
+})()
+]==]
+    local function run(js)
+        if not host then return "PREVIEW" end
+        local ok,v=pcall(panorama.RunScript,js)
+        if not ok or v==false then return "ERROR" end
+        local s=type(v)=="string" and v:match('MKO|([^"\r\n]+)') or nil
+        if not s then return "SENT" end
+        local parts={}
+        for piece in (s.."|"):gmatch("(.-)|") do parts[#parts+1]=piece end
+        return parts[1],parts
+    end
+    local function restore(show)
+        net.last=nil
+        if not host then return end
+        local state,r=run(command("off",nil,show))
+        if state=="OFF" and r[2]=="0" then
+            net.rest=0;net.active=false;net.silentRetry=nil;status("ORIGINAL","Original styles / no reported errors")
+        elseif state=="SENT" then
+            net.rest=0;net.active=false
+            if show then net.silentRetry=ui.now+1 end
+            status("OFF","Restore sent / check the in-game notice")
+        else
+            net.rest=net.rest+1;net.active=true;net.retry=ui.now+min(8,net.rest*1.5)
+            local why=state=="WAIT" and "HUD unavailable" or state=="OFF" and (r[2].." restore issues") or "Restore failed"
+            status("RETRY",why..(net.rest<5 and " / retrying" or " / click Original to retry"),true)
+        end
+    end
+    local function service(now)
+        local req=net.mode;net.mode=nil
+        if not host then return end
+        if not enabled then
+            if req=="off" or (net.rest>0 and net.rest<5 and now>=net.retry) then restore(req=="off")
+            elseif net.silentRetry and now>=net.silentRetry then net.silentRetry=nil;restore(false) end
+            return
+        end
+        net.silentRetry=nil
+        local manual=d.rate==3
+        if req=="report" and manual and (not net.last or net.last~=payload()) then
+            flash("Manual changes pending / Apply first")
+            return
+        end
+        if not req and not net.dirty and (manual or (now<net.nextFull and now<net.nextPulse)) then return end
+        if not req and net.dirty and now<net.wake then return end
+        local changed=false
+        if req or net.dirty or not net.body then
+            net.body=payload();net.dirty=false
+            changed=net.body~=net.last or net.rate~=d.rate
+        end
+        if not req and manual then
+            if changed then status("MANUAL","Changes staged / click Apply") end
+            return
+        end
+        local full=req or now>=net.nextFull or not net.last
+        local op=req or (full and "sync" or changed and "edit" or "tick")
+        if op=="tick" and now<net.nextPulse then return end
+        local show=op=="report" or op=="apply"
+        local js=op=="tick" and pulse or command(op,net.body,show,full)
+        net.active=true
+        local result,r=run(js)
+        if req=="report" and ui.drawn and result~="ERROR" then
+            -- The Lua overlay otherwise covers Panorama's in-game diagnostic label.
+            ui.reportUntil=now+5.5
+        end
+        net.nextPulse=now+(d.rate==2 and 0.9 or 0.24)
+        if full then net.nextFull=now+(d.rate==2 and 10 or 6) end
+        if result=="OK" or result=="SENT" then
+            net.fail=0;net.last=net.body;net.rate=d.rate
+            if result=="SENT" then
+                if op~="tick" then status("SENT",op=="report" and "See the in-game notice for panel counts" or "Sent / use Panel report to check the HUD") end
+            else
+                local err=(tonumber(r[5]) or 0)+(tonumber(r[7]) or 0)
+                local found=tonumber((r[2] or ""):match("^%d+")) or 0
+                local phase=err>0 and "CHECK" or (found==0 and "NO TARGET" or "LIVE")
+                status(phase,(r[2] or "?").." modules   /   "..(r[3] or "0").." panels   /   "..err.." errors")
+                if show then log(net.status.." / no target: "..(r[8] or "-").." / unverified: "..(r[6] or "0")) end
+            end
+        else
+            net.fail=min(6,net.fail+1);net.last=nil
+            local waiting=result=="WAIT" or result=="MISS"
+            net.nextFull=now+(result=="MISS" and 0.08 or min(8,0.4*2^(net.fail-1)))
+            net.nextPulse=net.nextFull
+            local msg=waiting and "Waiting for a map" or result=="OLD" and "Unload old HUD and reload map" or
+                result=="STORE" and "Cannot retain controller" or "Panorama error"
+            status(waiting and "WAITING" or "CHECK",msg..(manual and " / click Apply" or " / retrying"),not waiting)
+        end
+    end
+
+    -- Input is read only. A closed studio never processes widget input.
+    local function down(code)
+        if not (input and input.IsButtonDown) then return false end
+        local ok,v=pcall(input.IsButtonDown,code)
+        return ok and (yes(v) or (type(v)=="number" and v>0))
+    end
+    local function clearDrag()
+        ui.drag=nil;ui.slider=nil;ui.wasHeld=down(1)
+    end
+    local function showStudio(value)
+        if ui.reportUntil and ui.now<ui.reportUntil then value=true end
+        ui.reportUntil=nil
+        ui.open=value;clearDrag();ui.arm=nil
+        if ui.window then call(ui.window,"SetActive",value) end
+        if value then ui.showHint=ui.now+4 end
+    end
+    local function keys()
+        local k=d.shortcut
+        local primary=({98,99,72,98})[k]
+        local vk=({118,119,45,118})[k]
+        -- Auto tests both F-key sets, never maps an ordinary letter to Insert.
+        local function test(f)
+            if d.keymap==2 then return f(primary) end
+            if d.keymap==3 or k==3 then return f(vk) end
+            return f(primary) or f(vk)
+        end
+        local code=k*10+d.keymap
+        local function compare(f)
+            if d.keymap==2 then return f(100) end
+            if d.keymap==3 then return f(120) end
+            return f(100) or f(120)
+        end
+        if input and input.IsButtonDown then
+            local pressed=test(down)
+            local rescue=down(98) or down(118)
+            local quick=compare(down)
+            if ui.bind~=code then ui.lastKey=pressed;ui.bind=code;ui.rescue=nil;ui.quick=quick end
+            if d.quick and quick and not ui.quick then action(enabled and "off" or "apply") end
+            ui.quick=quick
+            if k~=4 and pressed and not ui.lastKey then showStudio(not ui.open) end
+            ui.lastKey=pressed
+            if not rescue then ui.rescue=nil;ui.rescueLock=false
+            elseif not ui.rescueLock then
+                ui.rescue=ui.rescue or ui.now
+                if ui.now-ui.rescue>1.2 then
+                    ui.rescueLock=true;ui.cx=nil
+                    if k==4 and ui.open then showStudio(false)
+                    else
+                        showStudio(true);flash("Studio centered / open Aimware for cursor")
+                    end
+                end
+            end
+        elseif input and input.IsButtonPressed then
+            local function hit(c) local ok,v=pcall(input.IsButtonPressed,c);return ok and yes(v) end
+            if test(hit) then showStudio(not ui.open) end
+            if d.quick and compare(hit) then action(enabled and "off" or "apply") end
+        end
+    end
+    local function cursorAllowed()
+        if not d.guard or not ui.menu then return true end
+        local ok,v=call(ui.menu,"IsActive")
+        if not ok or v==nil then return true end
+        return yes(v)
+    end
+    if gui and gui.Reference then
+        for _,key in ipairs({"MENU","Menu"}) do
+            local ok,r=pcall(gui.Reference,key)
+            if ok and r and member(r,"IsActive") then ui.menu=r;break end
+        end
+    end
+
+    -- Studio renderer. Logical coordinates are shared by drawing and hit-testing.
+    local W,H=960,664
+    local ink="#0C101B"
+    local white,soft,muted,stroke="#F2F5FF","#C7D0E3","#909DB7","#30374C"
+    local panel,raised="#151B2A","#20283C"
+    local A,B,base,accent,second
+    local sin,cos,pi=math.sin,math.cos,math.pi
+    local colors,rounded={},false
+    local function rgbCached(c)
+        local x=colors[c]
+        if not x then
+            if ui.colorCount and ui.colorCount>1024 then colors={};ui.colorCount=0 end
+            x={rgb(c)};colors[c]=x;ui.colorCount=(ui.colorCount or 0)+1
+        end
+        return x[1],x[2],x[3]
+    end
+    local function blend(c,y,f)
+        local r,g,b=rgbCached(c);local u,v,w=rgbCached(y)
+        return hex(r+(u-r)*f,g+(v-g)*f,b+(w-b)*f)
+    end
+    local function color(c,opacity)
+        local r,g,b=rgbCached(c);draw.Color(r,g,b,clamp(round(opacity or 255),0,255))
+    end
+    local function X(x) return round(ui.x+x*ui.s) end
+    local function Y(y) return round(ui.y+y*ui.s) end
+    local function box(x,y,w,h,c,alpha,r)
+        if w<=0 or h<=0 then return end
+        local l,t,q,z=X(x),Y(y),X(x+w),Y(y+h)
+        if q<=l or z<=t then return end
+        color(c,alpha)
+        local radius=r and min(round(r*ui.s),floor((q-l)*0.5),floor((z-t)*0.5)) or 0
+        if radius<2 then draw.FilledRect(l,t,q,z);return end
+        if rounded then
+            if pcall(draw.RoundedRectFill,l,t,q,z,radius,1,1,1,1) then return end
+            rounded=false
+        end
+        if z-t>2*radius then draw.FilledRect(l,t+radius,q,z-radius) end
+        for i=0,radius-1 do
+            local dx=round(radius-math.sqrt(max(0,radius*radius-(radius-i-0.5)^2)))
+            draw.FilledRect(l+dx,t+i,q-dx,t+i+1)
+            draw.FilledRect(l+dx,z-i-1,q-dx,z-i)
+        end
+    end
+    local function framed(x,y,w,h,r,fill,border)
+        box(x,y,w,h,border or stroke,255,r)
+        box(x+1,y+1,w-2,h-2,fill,255,max(0,r-1))
+    end
+    local function dot(x,y,r,c,alpha) box(x-r,y-r,r*2,r*2,c,alpha,r) end
+    local function line(x,y,u,v,c,alpha)
+        color(c,alpha);draw.Line(X(x),Y(y),X(u),Y(v))
+    end
+    local function tri(x1,y1,x2,y2,x3,y3,c,alpha)
+        if ui.triangle then
+            color(c,alpha)
+            if pcall(draw.Triangle,X(x1),Y(y1),X(x2),Y(y2),X(x3),Y(y3)) then return end
+            ui.triangle=false
+        end
+        -- Strip fallback for the flat-base triangles used by the illustration.
+        local lo,hi=min(x1,x3),max(x1,x3)
+        for x=lo,hi-1,3 do
+            local f=x<x2 and (x-lo)/max(1,x2-lo) or (hi-x)/max(1,hi-x2)
+            box(x,y1+(y2-y1)*f,min(3,hi-x),max(1,(y1-y2)*f),c,alpha)
+        end
+    end
+    local function font(size,weight)
+        local h=max(8,round(size*ui.s));weight=weight or 500
+        local id=h*1000+weight
+        if not ui.fonts[id] then
+            local ok,f=pcall(draw.CreateFont,"Segoe UI",h,weight)
+            if not ok or not f or f==0 then ok,f=pcall(draw.CreateFont,"Tahoma",h,weight) end
+            if not ok or not f or f==0 then error("Could not create fonts") end
+            ui.fonts[id]=f
+        end
+        return ui.fonts[id]
+    end
+    local function measure(t,size)
+        if draw.GetTextSize then
+            local ok,w,h=pcall(draw.GetTextSize,t)
+            if ok and type(w)=="table" then w,h=w.x or w[1],w.y or w[2] end
+            if ok and finite(w) and w>0 then return w/ui.s,(finite(h) and h>0 and h/ui.s or size) end
+        end
+        return #t*size*0.54,size
+    end
+    local function txt(x,y,t,c,size,weight,align,bound)
+        t=tostring(t);size=size or 14
+        if #t==0 then return end
+        draw.SetFont(font(size,weight))
+        local w,h=measure(t,size)
+        if bound and w>bound then
+            local lo,hi=0,#t
+            while lo<hi do
+                local mid=floor((lo+hi+1)/2)
+                if measure(t:sub(1,mid).."..",size)<=bound then lo=mid else hi=mid-1 end
+            end
+            t=t:sub(1,lo).."..";w=measure(t,size)
+        end
+        if align=="center" then x=x-w/2 elseif align=="right" then x=x-w end
+        color(c or white);draw.Text(X(x),Y(y-h*0.5),t)
+    end
+    local function inside(x,y,w,h)
+        return ui.canClick and ui.mx>=x and ui.mx<x+w and ui.my>=y and ui.my<y+h
+    end
+    local function clicked(x,y,w,h)
+        if ui.pressed and inside(x,y,w,h) then ui.pressed=false;return true end
+        return false
+    end
+    local function ease(id,goal)
+        local old=ui.motion[id]
+        if old==nil or not d.motion then old=goal end
+        local v=old+(goal-old)*min(1,ui.dt*18)
+        ui.motion[id]=v;return v
+    end
+    local function chevron(x,y,left,c)
+        local dx=left and 1 or -1
+        line(x+dx*2,y-4,x-dx*2,y,c);line(x-dx*2,y,x+dx*2,y+4,c)
+    end
+    local function button(x,y,w,h,label,fn,style)
+        local hover=inside(x,y,w,h)
+        local t=ease("btn"..x..","..y,hover and 1 or 0)
+        local fill=style=="primary" and blend(accent,white,t*0.25) or
+            style=="ghost" and blend(panel,raised,t) or blend(raised,"#33425B",t)
+        if style=="primary" then box(x,y,w,h,fill,255,7)
+        else framed(x,y,w,h,7,fill,blend(stroke,accent,t*0.6)) end
+        txt(x+w*0.5,y+h*0.5,label,style=="primary" and "#0C1120" or (hover and white or soft),
+            style=="primary" and 15 or 14,600,"center",w-10)
+        if clicked(x,y,w,h) then fn() end
+    end
+    local function switch(x,y,k,on)
+        local v=ease("sw"..k,on and 1 or 0)
+        box(x,y-8,30,16,blend("#384158",accent,v),255,8)
+        dot(x+8+14*v,y,5.5,blend("#BDCAD8","#101427",v))
+    end
+    local function toggle(x,y,w,k,label)
+        local hot=inside(x,y-16,w,32)
+        txt(x,y,label or labels[k],hot and white or soft,14,500,nil,w-40)
+        switch(x+w-30,y,k,d[k])
+        if clicked(x,y-16,w,32) then set(k,not d[k]) end
+    end
+    local function track(x,y,w,k)
+        local l,h=limits[k][1],limits[k][2]
+        local frac=(d[k]-l)/(h-l)
+        local hot=inside(x-4,y-11,w+8,22)
+        if clicked(x-4,y-11,w+8,22) then ui.slider=k;ui.dragSaved=false end
+        if ui.held and ui.slider==k and ui.canClick then
+            frac=clamp((ui.mx-x)/w,0,1)
+            local val=round(l+frac*(h-l))
+            if val~=d[k] then
+                if not ui.dragSaved then checkpoint();ui.dragSaved=true end
+                set(k,val,true)
+            end
+        end
+        local c=k:sub(-1)=="2" and second or accent
+        box(x,y-2,w,4,"#343D54",255,2);box(x,y-2,w*frac,4,c,255,2)
+        dot(x+w*frac,y,hot and 6 or 5,c)
+        dot(x+w*frac,y,2,ink)
+    end
+    local function slider(x,y,w,k,label,suffix)
+        txt(x,y,label or labels[k],soft,14)
+        txt(x+w,y,d[k]..(suffix or ""),accent,14,600,"right")
+        track(x,y+18,w,k)
+    end
+    local function cycle(x,y,w,k,label)
+        local opts=choices[k]
+        txt(x,y,label or labels[k],soft,14,500,nil,w-175)
+        local l=x+w-164
+        framed(l,y-14,164,29,6,ink,stroke)
+        chevron(l+14,y,true,inside(l,y-16,28,32) and white or muted)
+        chevron(l+150,y,false,inside(l+136,y-16,28,32) and white or muted)
+        txt(l+82,y,opts[d[k]],white,13,600,"center",116)
+        if clicked(l,y-16,30,32) then set(k,(d[k]-2)%#opts+1)
+        elseif clicked(l+30,y-16,134,32) then set(k,d[k]%#opts+1) end
+    end
+    local function mark(x,y,s,c1,c2)
+        for i=0,3 do
+            local dx=i*s
+            line(x+dx,y+23*s,x+dx+5*s,y+3*s,c1)
+            line(x+dx+5*s,y+3*s,x+dx+13*s,y+16*s,c1)
+            line(x+dx+13*s,y+16*s,x+dx+21*s,y+3*s,c2)
+            line(x+dx+21*s,y+3*s,x+dx+26*s,y+23*s,c2)
+        end
+    end
+
+    -- Original, deterministic sample scene. No screenshots, textures or gameplay data.
+    local function skyline(x,y,w,h)
+        local sky=blend("#26345D",A,0.29)
+        for i=0,31 do
+            local f=i/31
+            box(x,y+h*i/32,w,h/32,blend("#101930",sky,min(f*1.45,1)))
+        end
+        local t=d.motion and ui.now or 0
+        for i=1,51 do
+            local xx=x+4+((i*1267)%709);local yy=y+4+((i*i*17+i*31)%97)
+            local u=(i%7==0) and 2 or 1
+            box(xx,yy,u,u,"#DEE9FF",140+sin(t*1.5+i)*80)
+        end
+        local sx,sy=x+482,y+57
+        dot(sx,sy,40,A,16);dot(sx,sy,30,A,23);dot(sx,sy,20,"#F2E5FF")
+        dot(sx+7,sy-5,18,blend("#101930",sky,0.34))
+        for i=0,7 do
+            local xx=x+i*86+10; local yy=y+64+(i*23)%30
+            line(xx,yy,xx+46,yy,B,38);line(xx+25,yy+4,xx+68,yy+4,A,48)
+        end
+        local rgb1=blend("#222943",A,0.14)
+        for i=0,7 do
+            local xx=x+i*89;local h1=i%3==0 and 78 or 48
+            local x1=max(x,xx-52);local x3=min(x+w,xx+167)
+            tri(x1,y+146,xx+42,y+146-h1-(i*17)%27,x3,y+146,rgb1)
+            tri(xx+42,y+146,xx+42,y+146-h1-(i*17)%27,x3,y+146,"#222D4D",176)
+        end
+        for i=0,5 do
+            local xx=x+i*121
+            tri(max(x,xx-60),y+160,xx+22,y+86+(i*59)%39,min(x+w,xx+169),y+160,"#17243F")
+        end
+        for i=0,42 do
+            local xx=x+i*16.6;local hh=(i*i*37+3*i)%29+7
+            local width=10+(i*13)%13
+            box(xx,y+155-hh,width,hh+10,"#121C33")
+            if i%2==0 then
+                for j=1,3 do box(xx+2+j*2,y+159-hh,1,2,B,110) end
+            else line(xx+5,y+155-hh,xx+5,y+148-hh,"#141D34") end
+        end
+        -- A pair of aerials and a rippling lake.
+        for _,xx in ipairs({x+167,x+538}) do
+            line(xx-6,y+146,xx,y+89,"#10172B");line(xx+6,y+146,xx,y+89,"#10172B")
+            line(xx-9,y+110,xx+9,y+110,"#10172B");dot(xx,y+89,1.7,A,180+70*sin(t*2))
+        end
+        box(x,y+151,w,h-151,"#111B31")
+        for i=1,38 do
+            local xx=x+((i*577)%650);local yy=y+151+(i*31)%49
+            line(xx,yy,xx+(i*57)%58,yy,i%2==0 and B or A,20+i%27)
+        end
+        for i=0,11 do
+            local v=22-i*1.5;local dx=sin(t*1.6+i)*5
+            line(sx-v+dx,y+151+i*4,sx+v+dx,y+151+i*4,"#E5D0FF",85-i*5)
+        end
+        box(x,y+152,w,h-152,"#060B15",68)
+    end
+    local function circle(x,y,r,c,z,alpha)
+        local steps=r>20 and 48 or 20
+        local ux,uy=x+r,y
+        for i=1,steps do
+            local a=i*2*pi/steps;local vx,vy=x+r*cos(a),y+r*sin(a)
+            line(ux,uy,vx,vy,z and blend(c,z,(sin(a)+1)*0.5) or c,alpha)
+            ux,uy=vx,vy
+        end
+    end
+    local function glyph(x,y,i,c)
+        if i==1 then
+            box(x-12,y-2,15,4,c);box(x+2,y-1,11,2,c);box(x-1,y-4,6,2,c)
+            line(x-5,y,x-7,y+5,c);line(x,y,x+2,y+4,c);line(x+1,y,x+3,y+4,c)
+        elseif i==2 then
+            box(x-6,y-4,13,4,c);box(x-5,y-1,4,6,c);line(x-1,y+2,x+2,y,c)
+        elseif i==3 then
+            line(x-8,y+3,x+8,y-4,c);line(x-7,y+4,x+6,y-2,c);line(x-4,y-1,x-2,y+5,c)
+        else
+            box(x-4,y-3,8,9,c,255,3);box(x-2,y-6,5,3,c);line(x+3,y-5,x+6,y,c)
+        end
+    end
+    local function preview()
+        local x,y=229,77
+        framed(x-1,y-1,716,208,3,panel,stroke)
+        skyline(x,y,714,206)
+        local function power(k) return min(248,d.opacity*2.55*d[k.."Alpha"]/100) end
+        local function plate(xx,yy,w,h,k,c,r)
+            local p=power(k);r=r or min(d.pills and d.radius>0 and 18 or d.radius,h/2)
+            local fill=d.surface==1 and d.rate~=2 and blend(base,c,0.025+d.contrast*0.0013) or base
+            if d.glow>0 and d.surface~=3 and d.rate~=2 then box(xx-2,yy-2,w+4,h+4,c,d.glow*1.8,r+2) end
+            if d.edge>0 then box(xx,yy,w,h,c,p*0.77,r) end
+            local u=d.edge>0 and (d.edge>2 and 2 or 1) or 0
+            box(xx+u,yy+u,w-u*2,h-u*2,fill,d.surface==3 and p*0.7 or min(255,p+36),max(0,r-u))
+        end
+        local ct,tt=d.team and "#90CEFF" or B,d.team and "#FFD48A" or A
+        local function ring(xx,yy,r,c,k)
+            local a=power(k)
+            if d.rings then
+                circle(xx,yy,r,c,d.duo and (c==A and B or A) or nil,a)
+                if d.icon==3 then circle(xx,yy,r+1,c,nil,a) end
+            end
+        end
+        if d.radar then
+            local xx,yy=x+54,y+51
+            local p=power("radar")
+            if d.glow>0 and d.rate~=2 then dot(xx,yy,39,A,d.glow*3) end
+            dot(xx,yy,35,"#0B1221",247)
+            local m="#37435A"
+            box(xx-19,yy-23,13,22,m);box(xx-19,yy-2,27,7,m)
+            box(xx+5,yy-18,16,12,m);box(xx+14,yy-7,7,21,m)
+            box(xx-14,yy+8,9,15,m);box(xx+4,yy+12,15,10,m)
+            line(xx-28,yy+6,xx-22,yy+6,B,145);line(xx,yy-30,xx,yy-25,B,145)
+            if d.edge>0 then
+                circle(xx,yy,35,A,d.duo and B or nil,p+30)
+                if d.edge>1 then circle(xx,yy,36,A,d.duo and B or nil,p) end
+                if d.ticks then circle(xx,yy,32,B,nil,p*0.35) end
+            end
+            dot(xx,yy,2.5,white);dot(xx-12,yy-13,2,tt);dot(xx+14,yy+10,2,ct)
+            txt(xx,yy+47,"A SITE",d.accents and tt or white,11,700,"center")
+        end
+        if d.money then
+            plate(x+19,y+110,64,20,"money",B)
+            txt(x+51,y+120,"$ 8,000",white,12,700,"center")
+        end
+        if d.score and d.flat then
+            plate(x+303,y+14,108,24,"score",A)
+            txt(x+321,y+26,"08",ct,14,700,"center")
+            txt(x+357,y+26,"1:24",white,13,600,"center")
+            txt(x+393,y+26,"05",tt,14,700,"center")
+            plate(x+333,y+39,48,15,"score",B)
+            txt(x+357,y+46,"3   /   2",white,10,600,"center")
+        elseif d.score then
+            plate(x+325,y+12,64,40,"score",A,7)
+            txt(x+357,y+22,"1:24",white,13,600,"center")
+            txt(x+342,y+41,"08",ct,14,700,"center")
+            txt(x+372,y+41,"05",tt,14,700,"center")
+        end
+        if d.avatars then
+            for i,dx in ipairs({258,285,429,456}) do
+                local xx=x+dx; local col=i<=2 and ct or tt
+                dot(xx,y+26,11,"#141D32");dot(xx,y+23,3.5,col);box(xx-6,y+28,12,5,col,240,3)
+                ring(xx,y+26,11,col,"avatars")
+            end
+        end
+        if d.feed then
+            for i=0,1 do
+                local xx,yy=x+551+i*13,y+17+i*25
+                plate(xx,yy,147-i*13,21,"feed",i==0 and A or B)
+                if d.badges then
+                    dot(xx+11,yy+10,7,A);txt(xx+11,yy+10,i==0 and "N" or "L",ink,10,700,"center")
+                    dot(x+687,yy+10,7,B);txt(x+687,yy+10,i==0 and "S" or "A",ink,10,700,"center")
+                end
+                txt(xx+23,yy+10,i==0 and "Nova" or "Lux",white,11,600)
+                glyph(xx+67,yy+10,i+1,B)
+                txt(x+673,yy+10,i==0 and "Sage" or "Ash",soft,11,600,"right")
+            end
+        end
+        if d.chat then
+            plate(x+17,y+150,153,21,"chat",A,min(8,d.radius))
+            if d.chips then box(x+22,y+154,26,13,B,65,5) end
+            txt(x+35,y+160,"CT",B,10,700,"center");txt(x+55,y+160,"Nova    Nice round",white,11,600)
+            local dx=d.floating and 32 or 17
+            plate(x+dx,y+175,d.floating and 123 or 153,18,"chat",B);txt(x+dx+10,y+184,"Say to team",soft,11)
+            chevron(x+(d.floating and 143 or 157),y+184,false,second)
+        end
+        if d.alerts then
+            plate(x+313,y+118,88,19,"alerts",A)
+            txt(x+357,y+127,"WARMUP",white,11,600,"center")
+        end
+        if d.vitals then
+            if not d.lite then plate(x+223,y+164,103,28,"vitals",B);plate(x+389,y+164,79,28,"vitals",A) end
+            txt(x+235,y+176,"HP",ct,11,700);txt(x+256,y+176,"100",white,15,700)
+            txt(x+288,y+176,"AP",ct,11,700);txt(x+310,y+176,"82",white,14,700)
+            box(x+235,y+188,42,2,B,power("vitals"));box(x+288,y+188,32,2,A,power("vitals"))
+            dot(x+357,y+178,16,base);circle(x+357,y+178,16,A,B,power("vitals"))
+            mark(x+348,y+170,0.61,A,B)
+            txt(x+405,y+177,"30",tt,17,700);txt(x+431,y+177,"/  90",soft,13,600)
+        end
+        for i=1,4 do
+            local dx,dy=cos(i*pi/2),sin(i*pi/2)
+            line(x+357+dx*3,y+96+dy*3,x+357+dx*6,y+96+dy*6,white,170)
+        end
+        if d.slots then
+            for i=1,4 do
+                local xx,yy=x+551+32*i,y+171
+                local w=i==1 and 34 or 26
+                if not d.compact then xx=x+677;yy=y+73+i*27;w=42 end
+                local r=d.slotstyle==1 and 16 or (d.slotstyle==2 and 10 or 4)
+                plate(xx-w/2,yy-12,w,24,"slots",i==1 and A or B,r)
+                glyph(xx,yy,i,i==1 and A or white)
+            end
+            txt(x+697,y+194,"RIFLE",soft,10,600,"right")
+        end
+        if ui.inspectBuy and d.buy then
+            plate(x+192,y+39,330,122,"buy",B,10)
+            for i,t in ipairs({"Gear","Pistols","Mid","Rifles","Utility"}) do
+                local cx=x+229+(i-1)*64
+                txt(cx,y+57,t,B,12,600,"center")
+                for j=1,3 do
+                    box(cx-27,y+71+(j-1)*27,54,24,ink,195,5)
+                    glyph(cx,y+82+(j-1)*27,1+(i+j)%4,white)
+                end
+            end
+        end
+    end
+    local pages={"Modules","Appearance","Colors","Details","Profiles","System"}
+    local function rail()
+        framed(16,76,196,516,11,panel,stroke)
+        txt(32,96,"COLORWAYS",muted,12,700)
+        txt(194,96,#palettes,accent,12,700,"right")
+        for i,p in ipairs(palettes) do
+            local y=113+(i-1)*29;local active=i==d.theme
+            local hot=inside(24,y,180,28)
+            local t=ease("rail"..i,active and 1 or hot and 0.47 or 0)
+            if t>0.02 then box(24,y,180,27,blend(panel,p[2],0.20*t),255,6) end
+            if active then box(24,y+5,3,17,accent,255,2) end
+            dot(42,y+13,6,p[2]);dot(51,y+13,6,p[3],239)
+            txt(68,y+13,active and d.custom and "Custom" or p[1],active and white or (hot and white or soft),14,active and 700 or 500)
+            if active then
+                line(180,y+13,184,y+17,accent);line(184,y+17,191,y+9,accent)
+                line(180,y+14,184,y+18,accent);line(184,y+18,191,y+10,accent)
+            end
+            if clicked(24,y,180,28) then set("theme",i) end
+        end
+    end
+    local function nav()
+        framed(228,296,716,42,8,panel,stroke)
+        for i,p in ipairs(pages) do
+            local x=232+(i-1)*118;local active=i==ui.page
+            local h=inside(x,298,118,38)
+            if h and not active then box(x+1,300,116,34,raised,255,6) end
+            txt(x+59,316,p,active and accent or h and white or soft,14,active and 700 or 500,"center",112)
+            if clicked(x,298,118,38) then ui.page=i;ui.arm=nil;ui.slider=nil end
+        end
+        box(247+ease("tab",(ui.page-1)*118),334,88,3,accent,255,2)
+    end
+    local function caption(x,y,label)
+        txt(x,y,label,accent,12,700)
+    end
+    local function columns()
+        framed(228,350,716,242,10,panel,stroke)
+        box(585,367,1,207,stroke)
+    end
+    local function modulePage()
+        columns();ui.inspectBuy=false
+        for _,x in ipairs({246,604}) do
+            caption(x,371,"COMPONENT");txt(x+319,371,"INTENSITY",muted,11,700,"right")
+        end
+        for i,row in ipairs(modules) do
+            local k=row[1];local x=i<=5 and 246 or 604
+            local y=405+((i-1)%5)*39
+            if i~=1 and i~=6 then box(x,y-19,319,1,"#252C40") end
+            local hot=inside(x-3,y-17,322,35)
+            if k=="buy" then ui.inspectBuy=hot end
+            switch(x,y,k,d[k]);txt(x+42,y,row[2],hot and white or d[k] and soft or muted,14,500,nil,134)
+            if clicked(x-2,y-17,175,34) then set(k,not d[k]) end
+            track(x+186,y,83,k.."Alpha")
+            txt(x+319,y,d[k.."Alpha"].."%",d[k] and accent or muted,13,600,"right")
+        end
+    end
+    local function appearancePage()
+        columns()
+        local x,z,w=246,604,319
+        cycle(x,378,w,"surface")
+        slider(x,416,w,"opacity",nil,"%")
+        slider(x,461,w,"radius",nil," px")
+        slider(x,506,w,"edge",nil," px")
+        slider(x,551,w,"glow")
+        slider(z,376,w,"contrast",nil,"%")
+        toggle(z,431,w,"pills");toggle(z,468,w,"duo")
+        toggle(z,505,w,"accents");toggle(z,542,w,"team")
+        txt(z,574,"A zero radius keeps surfaces square.",muted,12)
+    end
+    local function colorPage()
+        columns()
+        for i,x in ipairs({246,604}) do
+            local c=i==1 and A or B
+            box(x,369,25,25,c,255,6)
+            txt(x+38,381,i==1 and "Primary" or "Secondary",white,16,650)
+            txt(x+319,381,c,soft,14,600,"right")
+            for j,k in ipairs({"r","g","b"}) do
+                slider(x,417+(j-1)*42,319,k..i,({"Red","Green","Blue"})[j])
+            end
+        end
+        toggle(246,558,319,"custom")
+        button(604,542,150,32,"Swap colors",function()
+            checkpoint(); d.r1,d.g1,d.b1,d.r2,d.g2,d.b2=d.r2,d.g2,d.b2,d.r1,d.g1,d.b1;d.custom=true;changed()
+        end)
+        button(765,542,158,32,"Use palette",function() set("theme",d.theme) end)
+    end
+    local function detailsPage()
+        columns()
+        local x,z,w=246,604,319
+        caption(x,371,"FRAMES");caption(z,371,"HUD DETAILS")
+        cycle(x,406,w,"icon");cycle(x,446,w,"slotstyle")
+        toggle(x,486,w,"rings");toggle(x,525,w,"compact")
+        toggle(x,563,w,"ticks")
+        toggle(z,406,w,"chips");toggle(z,446,w,"badges")
+        toggle(z,486,w,"lite");toggle(z,525,w,"flat")
+        toggle(z,563,w,"floating")
+    end
+    local function profilePage()
+        columns()
+        caption(246,373,"PRESETS");caption(604,373,"SAVED PROFILES")
+        for i,p in ipairs(profiles) do
+            local x=246+(i-1)%2*165;local y=399+floor((i-1)/2)*48
+            local colorset=palettes[p[2]]
+            local hot=inside(x,y,154,37)
+            framed(x,y,154,37,7,hot and "#303750" or raised,hot and colorset[2] or stroke)
+            dot(x+17,y+18,6,colorset[2]);dot(x+25,y+18,6,colorset[3])
+            txt(x+43,y+18,p[1],white,14,600)
+            if clicked(x,y,154,37) then preset(i) end
+        end
+        for i,key in ipairs({"A","B","C"}) do
+            local y=399+(i-1)*48
+            txt(604,y+18,"Slot "..key,white,14,600)
+            local slotKey=key
+            button(712,y,99,37,"Save",function() slot(slotKey,true) end)
+            button(822,y,101,37,"Load",function() slot(slotKey,false) end)
+        end
+        txt(246,557,"Presets preserve your module switches.",muted,12,500,nil,320)
+        txt(604,557,"Save writes locally if file access is available.",muted,12,500,nil,320)
+    end
+    local function systemPage()
+        columns()
+        local x,z,w=246,604,319
+        cycle(x,379,w,"rate");cycle(x,419,w,"shortcut")
+        cycle(x,459,w,"keymap");cycle(x,499,w,"zoom")
+        toggle(x,542,w,"guard")
+        toggle(x,573,w,"quick")
+        caption(z,375,"PANORAMA")
+        txt(z,407,not host and "Preview only. RunScript is unavailable." or
+            d.rate==3 and "Manual mode waits for Apply." or d.rate==2 and "Eco reduces refresh and glow." or "Adaptive refresh follows HUD changes.",soft,14,500,nil,w)
+        txt(z,432,"The report appears above the HUD on a map.",muted,13,500,nil,w)
+        button(z,453,w,35,"Panel report",function() action("report") end)
+        button(z,500,154,35,"Center window",function() ui.cx=nil end)
+        button(z+165,500,154,35,"Reset",reset)
+        toggle(z,562,w,"motion")
+    end
+    local content={modulePage,appearancePage,colorPage,detailsPage,profilePage,systemPage}
+    local function header()
+        mark(27,19,1.1,accent,second)
+        txt(75,33,"MAKIA",white,24,750)
+        box(163,21,1,24,stroke)
+        txt(182,33,"HUD Studio",soft,17,600)
+        framed(295,21,66,23,6,raised,stroke);txt(328,32,"v5.0.0",second,12,600,"center")
+        txt(388,33,"SAMPLE PREVIEW",muted,11,650)
+        if d.quick then txt(587,33,"F9  /  HUD",second,12,650,"right") end
+        button(613,17,70,32,"Undo",function() undo(true) end,"ghost")
+        button(691,17,70,32,"Redo",function() undo(false) end,"ghost")
+        framed(781,17,103,32,6,raised,stroke)
+        txt(832,33,choices.shortcut[d.shortcut],accent,13,650,"center",94)
+        local hot=inside(904,16,36,34)
+        box(904,16,36,34,hot and "#593043" or panel,255,7)
+        line(917,28,927,38,white);line(917,38,927,28,white)
+        if clicked(904,16,36,34) then showStudio(false) end
+        if clicked(0,0,596,64) then ui.drag={ui.rawX-ui.x,ui.rawY-ui.y} end
+        box(16,63,928,1,stroke)
+    end
+    local function footer()
+        box(16,606,928,1,stroke)
+        local badgeColor=({LIVE="#73E0B3",SENT=second,ORIGINAL=muted,OFF=muted,PREVIEW=muted})[net.phase] or "#FFCE84"
+        dot(32,633,4,badgeColor)
+        txt(46,633,net.phase,badgeColor,12,700,nil,88)
+        local note=(ui.note and ui.now<ui.expire) and ui.note or net.status
+        txt(145,633,note,soft,13,500,nil,437)
+        button(605,615,155,36,enabled and "Original" or "Retry restore",function() action("off") end)
+        button(772,615,172,36,enabled and "Apply HUD" or "Enable HUD",function() action("apply") end,"primary")
+    end
+    local function dimensions(f)
+        local x,y=f()
+        if type(x)=="table" then x,y=x[1] or x.x,x[2] or x.y end
+        x,y=tonumber(x),tonumber(y)
+        if finite(x) and finite(y) then return x,y end
+    end
+    local function getScreen()
+        local w,h=dimensions(draw.GetScreenSize)
+        if not w or w<300 or h<220 then return end
+        local s=min(({0.85,1,1.15,1.30})[d.zoom],(w-16)/W,(h-16)/H)
+        ui.s=s
+        if ui.sw~=w or ui.sh~=h or ui.cx==nil then ui.cx=w*0.5;ui.cy=h*0.5;ui.sw=w;ui.sh=h end
+        ui.x=clamp(round(ui.cx-0.5*W*s),0,w-W*s)
+        ui.y=clamp(round(ui.cy-0.5*H*s),0,h-H*s)
+        return true
+    end
+    local function studio()
+        if not getScreen() then return end
+        if ui.reportUntil then
+            if ui.now<ui.reportUntil then
+                clearDrag()
+                if cursorAllowed() then
+                    local k=choices.shortcut[d.shortcut]
+                    box(276,H-38,408,32,panel,242,8)
+                    txt(480,H-22,"Panel report  /  "..k.." to return   "..math.ceil(ui.reportUntil-ui.now).." s",
+                        white,14,600,"center",390)
+                end
+                return
+            end
+            ui.reportUntil=nil;clearDrag()
+        end
+        if not cursorAllowed() then
+            clearDrag()
+            if ui.now<ui.showHint then
+                box(284,0,392,32,panel,246,7)
+                txt(480,16,"Open the Aimware menu to use the HUD studio",white,14,600,"center",374)
+            end
+            return
+        end
+        local mx,my=dimensions(input.GetMousePos)
+        if not mx then error("Mouse coordinates unavailable") end
+        ui.rawX,ui.rawY=mx,my
+        ui.canClick=true;ui.held=down(1)
+        ui.pressed=ui.held and not ui.wasHeld;ui.wasHeld=ui.held
+        if not ui.held then ui.drag=nil;ui.slider=nil end
+        if ui.drag then
+            ui.x=clamp(mx-ui.drag[1],0,ui.sw-W*ui.s);ui.y=clamp(my-ui.drag[2],0,ui.sh-H*ui.s)
+            ui.cx=ui.x+W*ui.s/2;ui.cy=ui.y+H*ui.s/2
+        end
+        ui.mx=(mx-ui.x)/ui.s;ui.my=(my-ui.y)/ui.s
+        A,B,base=palette()
+        local function readable(c)
+            local r,g,b=rgbCached(c)
+            if 0.21*r+0.72*g+0.07*b<125 then return blend(c,white,0.55) end
+            return c
+        end
+        accent,second=readable(A),readable(B)
+        box(1,4,W-2,H-4,"#03050C",136,16)
+        framed(0,0,W,H,14,ink,"#39415B")
+        header();rail();nav()
+        ui.inspectBuy=false;content[ui.page]()
+        preview();footer()
+    end
+    local function initDraw()
+        if not (draw and input and input.GetMousePos and input.IsButtonDown and
+                draw.Color and draw.FilledRect and draw.Line and draw.GetScreenSize and draw.Text and
+                draw.SetFont and draw.CreateFont) then return false end
+        rounded=type(draw.RoundedRectFill)=="function";ui.triangle=type(draw.Triangle)=="function"
+        return true
+    end
+    -- Native recovery UI uses the very same values and actions. Split long pages
+    -- to keep the bottom controls reachable in smaller Aimware windows.
+    local function buildNative()
+        if not (gui and gui.Window and gui.Groupbox and gui.Checkbox and gui.Combobox and gui.Slider) then return false end
+        local unpackList=table.unpack or unpack
+        local id="makia.orbit.500."
+        local ww,hh=440,560
+        if draw and draw.GetScreenSize then
+            local ok,w,h=pcall(dimensions,draw.GetScreenSize)
+            if ok and w then ww=min(ww,max(275,w-36));hh=min(hh,max(320,h-50)) end
+        end
+        local parent=gui.Window(id.."studio","MAKIA  /  HUD Studio   5.0.0",16,18,ww,hh)
+        if not parent then return false end
+        ui.window=parent
+        local g=gui.Groupbox(parent,"ORBIT     /     F7",10,10,ww-20,0)
+        if not g then return false end
+        local tabs={"Appearance","Components","Intensity","Details","RGB","Profiles","System"}
+        local drop=gui.Combobox(g,id.."page","Page",unpackList(tabs))
+        local refs,section={},{}
+        local function add(k,tab)
+            local r
+            if choices[k] then r=gui.Combobox(g,id..k,labels[k],unpackList(choices[k]))
+            elseif limits[k] then r=gui.Slider(g,id..k,labels[k],d[k],limits[k][1],limits[k][2],1)
+            else r=gui.Checkbox(g,id..k,labels[k],d[k]) end
+            if r then refs[k]=r;section[r]=tab end
+        end
+        local function btn(name,fn,tab)
+            if not gui.Button then return end
+            local r=gui.Button(g,name,fn)
+            if r and tab then section[r]=tab end
+        end
+        local enable=gui.Checkbox(g,id.."master","Enable HUD",enabled)
+        btn("Apply HUD",function() action("apply") end)
+        btn("Original",function() action("off") end)
+        if gui.Text then ui.statusRef=gui.Text(g,"Starting...") end
+        for _,k in ipairs({"theme","surface","opacity","radius","edge","glow","contrast","pills","team","accents"}) do add(k,1) end
+        for _,m in ipairs(modules) do add(m[1],2) end
+        for _,m in ipairs(modules) do add(m[1].."Alpha",3) end
+        for _,k in ipairs({"rings","icon","slotstyle","compact","chips","badges","duo","lite","ticks","flat","floating"}) do add(k,4) end
+        for _,k in ipairs({"custom","r1","g1","b1","r2","g2","b2"}) do add(k,5) end
+        for i,p in ipairs(profiles) do local j=i;btn(p[1],function() preset(j) end,6) end
+        for _,v in ipairs({"A","B","C"}) do
+            local k=v;btn("Save "..k,function() slot(k,true) end,6);btn("Load "..k,function() slot(k,false) end,6)
+        end
+        for _,k in ipairs({"rate","shortcut","keymap","quick"}) do add(k,7) end
+        btn("Panel report",function() action("report") end,7)
+        btn("Undo",function() undo(true) end,7);btn("Redo",function() undo(false) end,7);btn("Reset",reset,7)
+        local last,previous={},nil
+        local function put(r,v)
+            local ok=call(r,"SetValue",v)
+            if not ok and type(v)=="boolean" then call(r,"SetValue",v and 1 or 0) end
+        end
+        ui.sync=function()
+            if ui.reading then return end
+            for k,r in pairs(refs) do
+                local v=choices[k] and (d[k]-1) or d[k];put(r,v)
+                local ok,raw=call(r,"GetValue");last[k]=ok and raw or v
+            end
+            put(enable,enabled)
+        end
+        local function read()
+            local ok,v=call(drop,"GetValue")
+            local page=ok and tonumber(v) or 0;page=clamp(floor(page),0,6)+1
+            if previous~=page then
+                previous=page;for r,tab in pairs(section) do call(r,"SetInvisible",tab~=page) end
+            end
+            local ok2,raw=call(enable,"GetValue")
+            if ok2 and raw~=nil and yes(raw)~=enabled then action(yes(raw) and "apply" or "off") end
+            ui.reading=true
+            local mod=false
+            for k,r in pairs(refs) do
+                if section[r]==page then
+                    local got,x=call(r,"GetValue")
+                    if got and x~=nil and x~=last[k] then
+                        last[k]=x;mod=true
+                        if choices[k] then x=(tonumber(x) or 0)+1 end
+                        set(k,x)
+                    end
+                end
+            end
+            ui.reading=false
+            if mod then ui.sync() end
+            local s=ui.note and ui.now<ui.expire and ui.note or net.status
+            if ui.statusRef and s~=ui.lastLabel then call(ui.statusRef,"SetText",s);ui.lastLabel=s end
+        end
+        ui.sync();ui.read=read;read()
+        call(parent,"SetActive",true);return true
+    end
+    local function fallback()
+        ui.drawn=false
+        local ok,v=pcall(buildNative)
+        if not ok or not v then
+            if ui.window then call(ui.window,"SetActive",false) end
+            ui.window=nil;ui.sync=nil;ui.read=nil
+            log("Studio controls unavailable. Using the current settings. "..(ok and "" or tostring(v)))
+        else log("Using Aimware native controls.") end
+    end
+    local function shutdown()
+        if ui.dead then return end
+        ui.dead=true
+        if host and net.active then
+            local ok,err=pcall(restore,false)
+            if not ok or net.rest>0 then log("Restore not confirmed. Check the current HUD. "..tostring(err or "")) end
+        end
+        if ui.window then call(ui.window,"SetActive",false) end
+        if ui.launch then call(ui.launch,"SetInvisible",true) end
+    end
+    local function drawFrame()
+        if ui.dead then return end
+        local now=advance()
+        keys()
+        if ui.open and ui.drawn then
+            local ok,why=pcall(studio)
+            if not ok then
+                log("Studio drawing unavailable: "..tostring(why));clearDrag();fallback()
+            end
+        elseif ui.read and now>=(ui.nextRead or 0) then
+            ui.nextRead=now+0.1
+            local ok,why=pcall(ui.read)
+            if not ok then ui.read=nil;log("Native UI error: "..tostring(why)) end
+        end
+        service(now)
+    end
+    local function safeFrame()
+        local ok,why=pcall(drawFrame)
+        if not ok then
+            local s=tostring(why)
+            if ui.lastError~=s then log("Draw error: "..s);ui.lastError=s end
+        end
+    end
+    local function registerEvent(name,fn)
+        local ok,v=pcall(callbacks.Register,name,fn)
+        if not ok or v==false then ok,v=pcall(callbacks.Register,name,"makia.orbit.500."..name,fn) end
+        return ok and v~=false
+    end
+    if not registerEvent("Unload",shutdown) then log("Unload callback unavailable. Nothing changed.");return end
+    ui.drawn=initDraw();ui.showHint=4;clearDrag()
+    if not ui.drawn then fallback() end
+    if gui and gui.Reference and gui.Button then
+        local ok,parent=pcall(gui.Reference,"Miscellaneous","Features")
+        if ok and parent then
+            local added,r=pcall(gui.Button,parent,"MAKIA  /  Open HUD studio",function()
+                if not ui.dead then ui.cx=nil;showStudio(true) end
+            end)
+            if added then ui.launch=r end
+        end
+    end
+    if not registerEvent("Draw",safeFrame) then shutdown();log("Draw unavailable. Nothing changed.");return end
+    log(host and "Ready. Open Aimware for the cursor. F7 toggles the studio. Apply HUD on a map." or
+        "panorama.RunScript unavailable. Preview only. Nothing was applied.")
+end
+local ok,why=pcall(start)
+if not ok and print then print("[MAKIA 5] Startup failed: "..tostring(why)) end
