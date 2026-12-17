@@ -1,0 +1,1786 @@
+-- makia lua  /  Christmas edition  /  Local 3.0
+-- One window, one effects list, and a local scoreboard sample.
+-- Insert toggles visibility. Drag the title bar to move the window. 
+do
+local function start()
+    assert(callbacks and callbacks.Register and globals, "Missing callbacks or clock")
+    local titles={
+        [0]="Off", "Fake Name", "Animated Tag", "Static Tag",
+        "Static + Pulse", "Minecraft Enchantment", "Radar Pulse",
+        "Airplane Impact", "Hungry Ghost", "UFO Abduction", "Electric Shock",
+        "Snake", "Gift Reveal", "Cyber Decoder", "Heartbeat", "Moon Phases",
+        "Dinosaur Attack", "Racing Car", "Magic Reveal", "Spider Web",
+        "Random Effects", "Matrix Glitch"
+    }
+    local function number(i) return string.format("%02d",i) end
+    -- All identifiers below are private to this module.
+    local cfg={
+        effect=7, tagDelay=0.3, text="MAHAN", base="PLAYER", order="07,11,09", play=0, pause=0,
+        speed=1, step=100, duration=5, gap=0.3, style=1, place=0, size=36, spot=0,
+        snow=1, lights=0, color=0, direction=0, flight=1, blast=0, flash=300,
+        smoke=0, scatter=0, rebuild=0, font=0, repeatCount=1
+    }
+    local function value(k) return cfg[k] end
+    local function text(k) return cfg[k] or "" end
+    local state={restart=true,elapsed=0,seed=73,tab=1,open=true,closed=false,frameText="",framePhase="hold"}
+    local clock=globals.RealTime or globals.CurTime
+    assert(clock,"Missing host clock")
+    local floor,sin,cos,pi,max,min=math.floor,math.sin,math.cos,math.pi,math.max,math.min
+    local function clamp(v,a,b) return min(b,max(a,v)) end
+    local function iround(v) return floor(v+0.5) end
+
+    -- Split on UTF-8 boundaries, grouping common marks and joined emoji.
+    -- Keep the user's original string in the edit box. Limit generated frames only.
+    local function split(s)
+        local a, joined, flag = {}, false, false
+        for c in s:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+            local mark = c:match("^[\204\205]") or c:match("^\217[\139-\159]") or
+                c:match("^\240\159\143[\187-\191]") or c=="\239\184\143" or
+                c=="\226\128\141" or c=="\226\128\140"
+            local regional = c:match("^\240\159\135[\166-\191]") ~= nil
+            if #a>0 and (joined or mark or (flag and regional)) then
+                a[#a]=a[#a]..c
+            elseif #a>=64 then break
+            else a[#a+1]=c end
+            joined = c=="\226\128\141"
+            flag = regional and not flag
+        end
+        return a
+    end
+    local function clean(s)
+        if type(s)~="string" then return "" end
+        return s:gsub("%c"," "):match("^%s*(.-)%s*$")
+    end
+
+    -- The classic controls describe local fields. These objects are private to
+    -- this function and never register a second form in the host.
+    local function makeClassic()
+        local panel={labels={},visible={},text="",lastGame=-1}
+        local gui={}
+        function gui.Reference() return panel end
+        function gui.Combobox(owner,key,caption,...)
+            owner.caption=caption
+            for index,label in ipairs({...}) do owner.labels[index-1]=label end
+            return {GetValue=function() return cfg.effect end}
+        end
+        function gui.Editbox(owner)
+            return {
+                GetString=function() return owner.text end,
+                SetInvisible=function(_,hide) owner.visible.text=not hide end
+            }
+        end
+        function gui.Slider(owner,key,caption,initial,low,high,step)
+            owner.speedName=caption
+            owner.range={low,high,step,"%.1f s"}
+            cfg.tagDelay=initial
+            return {
+                GetValue=function() return cfg.tagDelay end,
+                SetInvisible=function(_,hide) owner.visible.tagDelay=not hide end
+            }
+        end
+        -- A private clock and random generator keep this preview self-contained.
+        local globals={CurTime=clock}
+        local seed=713
+        local math={random=function(low,high)
+            seed=(seed*48271)%2147483647
+            return low+(seed%(high-low+1))
+        end}
+        local letters={}
+        -- First source. All non-UI access is retained as individual comments.
+ffi.cdef[[
+  void* GetModuleHandleA(const char* lpModuleName);
+]]
+
+local NULL = 0x0
+
+local ENGINE2_DLL_NAME = "engine2.dll"
+
+-- 0x180685698 - 0x180000000           = 0x685698
+local cVTable_Address_VEngineCvar007_offset   = NULL
+
+-- 0x1803FC080 - 0x180000000           = 0x3FC080
+local cResolveConVar_offset           = NULL
+
+-- rcx_2 + 0x58 ->        0x58 / 0x8   = 0xB
+local cVTable_FindConVar_offset         = 0xB
+
+-- var_b0 + 0x30
+local cConVarFlags             = 0x30
+
+local FCVAR_DEVELOPMENTONLY          = 0x2
+local FCVAR_USERINFO            = 0x200
+
+local function getOffsetFromPattern(cDllName, cPattern, cPatternOffset, cInstrSize)
+  local cPatternLocation = mem.FindPattern(cDllName, cPattern)
+  local cRelativeAddress = ffi.cast("int32_t*", cPatternLocation + cPatternOffset)[0x0]
+  return tonumber(cPatternLocation + cRelativeAddress + cInstrSize) - tonumber(ffi.cast("uintptr_t", ffi.C.GetModuleHandleA(cDllName)))
+end
+
+-- I hope those patterns won't break
+cVTable_Address_VEngineCvar007_offset   = getOffsetFromPattern(ENGINE2_DLL_NAME, "48 8B 0D ?? ?? ?? ?? 48 8B 16 48 89 7C 24 ?? 4C 89 4C 24 ??", 3, 7)
+cResolveConVar_offset      = getOffsetFromPattern(ENGINE2_DLL_NAME, "48 8B D3 E8 ?? ?? ?? ?? 48 8B 44 24", 4, 8)
+
+-- print("VEngineCvar007: " .. string.format("0x%X", cVTable_Address_VEngineCvar007_offset))
+-- print("ResolveConVarFunction: " .. string.format("0x%X", cResolveConVar_offset))
+
+local function patchConVar(cConVarName)
+  local engine2_base_address = tonumber(ffi.cast("uintptr_t", ffi.C.GetModuleHandleA(ENGINE2_DLL_NAME)))
+
+  if engine2_base_address == nil or engine2_base_address == NULL then
+    print("[patchConVar] Error, module aren't loaded")
+    return
+  end
+
+  local vTable_engine_address = tonumber(ffi.cast("uintptr_t*", engine2_base_address + cVTable_Address_VEngineCvar007_offset)[0x0])
+  local vTable_engine_table = tonumber(ffi.cast("uintptr_t*", vTable_engine_address)[0x0])
+
+  local pFindConVarFunction_address = ffi.cast("uintptr_t*", vTable_engine_table)[cVTable_FindConVar_offset]
+  local pFindConVarFunction = ffi.cast("void* (*)(void*, void*, const char*, int)", pFindConVarFunction_address)
+
+  local pFindConVarOutput = ffi.new("void*[1]")
+  local pFindConVarName = ffi.new("char[?]", cConVarName:len() + 0x1, cConVarName)
+
+  -- (*(uint64_t*)rcx_2 + 0x58))(rcx_2, &arg_8, rdi_2, 0)
+  local pFindConVarHandle_address = pFindConVarFunction(ffi.cast("void*", vTable_engine_address), pFindConVarOutput, pFindConVarName, 0x0)
+  local pFindConVarHandle = ffi.cast("void*", pFindConVarHandle_address)
+
+  -- int64_t* sub_1803fc080(int64_t* arg1, int32_t arg2, int16_t arg3)
+  local pResolveConVarFunction = ffi.cast("void* (*)(int64_t*, int32_t, int16_t)", tonumber(ffi.cast("uintptr_t", engine2_base_address + cResolveConVar_offset)))
+  local pResolveConVarOutput = ffi.new("int64_t[0x2]")
+
+  -- sub_1803fc080(&var_28, pFindConVarOutput, 0xffff);
+  -- It says 0xffff but we gonna use zero
+  local pResolveConVarResult = pResolveConVarFunction(pResolveConVarOutput, ffi.cast("int32_t", pFindConVarOutput[0x0]), 0x0)
+  
+  -- print(tonumber(pResolveConVarOutput[0x0])) -> another value?
+  -- print(tonumber(pResolveConVarOutput[0x1])) -> pointer
+
+  -- var_b0 + 0x30
+  local pCurrentConVarStruct_address = tonumber(pResolveConVarOutput[0x1])
+  local pCurrentConVarFlags = ffi.cast("uintptr_t*", pCurrentConVarStruct_address + cConVarFlags)
+
+  pCurrentConVarFlags[0x0] = bit.band(pCurrentConVarFlags[0x0], bit.bnot(FCVAR_DEVELOPMENTONLY))
+  pCurrentConVarFlags[0x0] = bit.bor(pCurrentConVarFlags[0x0], FCVAR_USERINFO)
+end
+
+-------------------/\-------------------
+local Aimware_Misc_Features_ref     = gui.Reference("Miscellaneous", "Features")
+local NameChanger_Combobox_ref       = gui.Combobox(Aimware_Misc_Features_ref, "var_NameChanger_Listbox", 
+              "Clan-tag/Name-tag", 
+              "Disabled", 
+              "Fake name", 
+              "Animated", 
+              "Static", 
+              "Static | Radar", 
+              "Minecraft enchantment | Radar", 
+              "Radar Exploit"
+              )
+local NameChanger_Clantag_Editbox_ref     = gui.Editbox(Aimware_Misc_Features_ref, "var_NameChanger_Clantag_Editbox", "")
+local NameChanger_Clantag_Speed_Slider_ref   = gui.Slider(Aimware_Misc_Features_ref, "var_NameChanger_Clantag_Speed_Slider", "Animation speed", 0.3, 0, 1, 0.1)
+-------------------\/-------------------
+
+local function GetMagicSymbols(iCount)
+  local magicSymbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+  local result = ""
+
+  for i = 1, iCount do
+    local magicIndex = math.random(1, magicSymbols:len())
+    result = result .. magicSymbols:sub(magicIndex, magicIndex)
+  end
+
+  return result
+end
+
+local cOldRealName = " "
+local function SaveRealPlayerName(cRealPlayerName)
+  cOldRealName = cRealPlayerName
+end
+
+local function GetRealPlayerName()
+  return cOldRealName
+end
+
+local function SetUserNameAndClantag(cClantagWithName)
+  client.Command('name ' .. '"' .. cClantagWithName .. '"', true)
+  client.Command('setinfo name ' .. '"' .. cClantagWithName .. '"', true)
+end
+
+local function DisabledClantagHandler()
+  SetUserNameAndClantag(cOldRealName)
+end
+
+local function StaticClantagHandler()
+  SetUserNameAndClantag(NameChanger_Clantag_Editbox_ref:GetString() .. " " .. cOldRealName)
+end
+
+local function FakeNameHandler()
+  SetUserNameAndClantag(NameChanger_Clantag_Editbox_ref:GetString())
+end
+
+local cAnimatedName = " "
+local iAnimatedNameCurrentIndex = -1
+local bReversed = false
+
+local cLastTimeChanged_AnimTag = -1
+
+local function AnimatedNameHandler()
+  if globals.CurTime() < cLastTimeChanged_AnimTag then
+    cLastTimeChanged_AnimTag = globals.CurTime()
+  end
+
+  if (globals.CurTime() - cLastTimeChanged_AnimTag) < NameChanger_Clantag_Speed_Slider_ref:GetValue() then
+    return
+  end
+
+  cLastTimeChanged_AnimTag = globals.CurTime()
+
+  local ExitBoxStr_len = NameChanger_Clantag_Editbox_ref:GetString():len()
+
+  if bReversed then
+    iAnimatedNameCurrentIndex = iAnimatedNameCurrentIndex + 1
+    if iAnimatedNameCurrentIndex > ExitBoxStr_len then
+      bReversed = false
+      iAnimatedNameCurrentIndex = ExitBoxStr_len
+    end
+  else
+    iAnimatedNameCurrentIndex = iAnimatedNameCurrentIndex - 1
+    if iAnimatedNameCurrentIndex < 0 then
+      bReversed = true
+      iAnimatedNameCurrentIndex = 0
+    end
+  end
+    
+  local cCurrentAnimatedNameTag = cAnimatedName:sub(1, iAnimatedNameCurrentIndex)
+  local cAdditionalSpaces = ("\xC2\xA0\xC2\xA0"):rep(ExitBoxStr_len - iAnimatedNameCurrentIndex)
+  SetUserNameAndClantag(cCurrentAnimatedNameTag .. cAdditionalSpaces .. " " .. cOldRealName)
+end
+
+local fakeChanged = false
+local function StaticRadarClantagHandler()
+  if fakeChanged then
+    SetUserNameAndClantag(NameChanger_Clantag_Editbox_ref:GetString() .. " " .. cOldRealName)
+    fakeChanged = false
+  else
+    SetUserNameAndClantag(NameChanger_Clantag_Editbox_ref:GetString() .. " " .. cOldRealName.. "\xC2\xA0")
+    fakeChanged = true
+  end
+end
+
+local function MinecraftEnchantmentClantagHandler()
+  SetUserNameAndClantag(GetMagicSymbols(math.random(10, 16)))
+end
+
+-- local fakeChanged = false
+local function RadarExploitClantagHandler()
+  if fakeChanged then
+    SetUserNameAndClantag(cOldRealName)
+    fakeChanged = false
+  else
+    SetUserNameAndClantag(cOldRealName .. "\xC2\xA0")
+    fakeChanged = true
+  end
+end
+
+local cInitTime = globals.CurTime()
+
+local bForceExit = false
+
+local bNameWasSaved = false
+local bNameWasChanged = false
+local cLastTimeChanged_logic = -1
+local function NameChangerLogicHandler()
+  if bForceExit then
+    return
+  end
+
+  if globals.CurTime() < cLastTimeChanged_logic then
+    cLastTimeChanged_logic = globals.CurTime()
+  end
+
+  if globals.CurTime() < cInitTime then
+    cInitTime = globals.CurTime()
+  end
+
+  if engine.GetServerIP() == nil then
+    cInitTime = globals.CurTime()
+    bNameWasSaved = false
+    return
+  end
+
+  if engine.GetMapName() == nil or engine.GetMapName() == "" then
+    cInitTime = globals.CurTime()
+    bNameWasSaved = false
+    return
+  end
+
+  local pLocalPLayerEnt = entities.GetLocalPlayer()
+if pLocalPLayerEnt == nil then
+    cInitTime = globals.CurTime()
+    bNameWasSaved = false
+    return
+  end
+
+  if (globals.CurTime() - cInitTime) < 1.0 then
+    bNameWasSaved = false
+    return
+  end
+  
+  if bNameWasSaved == false then
+    if pLocalPLayerEnt:IsPlayer() == false then
+      return
+    end
+
+    print("[+] Name changer should work correctly")
+    
+    SaveRealPlayerName(pLocalPLayerEnt:GetName())
+    bNameWasSaved = true
+    patchConVar("name")
+  end
+
+  if (globals.CurTime() - cLastTimeChanged_logic) > 0.03 then
+    cLastTimeChanged_logic = globals.CurTime()
+    local ComboboxValue = NameChanger_Combobox_ref:GetValue()
+    
+    -- Disabled
+    if ComboboxValue == 0 and bNameWasChanged == true then
+      DisabledClantagHandler()
+      bNameWasChanged = false
+    end
+  
+    -- Fake name
+    if ComboboxValue == 1 then
+      FakeNameHandler()
+      bNameWasChanged = true
+    end
+
+    -- Animated
+    if ComboboxValue == 2 then
+      if NameChanger_Clantag_Editbox_ref:GetString() ~= cAnimatedName then
+        cAnimatedName = NameChanger_Clantag_Editbox_ref:GetString()
+        iAnimatedNameCurrentIndex = NameChanger_Clantag_Editbox_ref:GetString():len()
+        bReversed = false
+      end
+
+      AnimatedNameHandler()
+      bNameWasChanged = true
+    end
+
+    -- Static
+    if ComboboxValue == 3 then
+      StaticClantagHandler()
+      bNameWasChanged = true
+    end
+
+    -- Static | Radar
+    if ComboboxValue == 4 then
+      StaticRadarClantagHandler()
+      bNameWasChanged = true
+    end
+
+    -- Minecraft enchantment | Radar
+    if ComboboxValue == 5 then
+      MinecraftEnchantmentClantagHandler()
+      bNameWasChanged = true
+    end
+
+    -- Radar Exploit
+    if ComboboxValue == 6 then
+      RadarExploitClantagHandler()
+      bNameWasChanged = true
+    end
+  end
+end
+
+local cLastTimeChanged_menu = -1
+local function NameChangerMenuHandler()
+  if bForceExit then
+    return
+  end
+
+  if globals.CurTime() < cLastTimeChanged_menu then
+    cLastTimeChanged_menu = globals.CurTime()
+  end
+
+  if (globals.CurTime() - cLastTimeChanged_menu) > 0.03 then
+    cLastTimeChanged_menu = globals.CurTime()
+    local ComboboxValue = NameChanger_Combobox_ref:GetValue()
+    
+    -- Disabled
+    if ComboboxValue == 0 then
+      NameChanger_Clantag_Editbox_ref:SetInvisible(true)
+      NameChanger_Clantag_Speed_Slider_ref:SetInvisible(true)
+    end
+  
+    -- Fake name
+    if ComboboxValue == 1 then
+      NameChanger_Clantag_Editbox_ref:SetInvisible(false)
+      NameChanger_Clantag_Speed_Slider_ref:SetInvisible(true)
+    end
+
+    -- Animated
+    if ComboboxValue == 2 then
+      NameChanger_Clantag_Editbox_ref:SetInvisible(false)
+      NameChanger_Clantag_Speed_Slider_ref:SetInvisible(false)
+    end
+
+    -- Static
+    if ComboboxValue == 3 then
+      NameChanger_Clantag_Editbox_ref:SetInvisible(false)
+      NameChanger_Clantag_Speed_Slider_ref:SetInvisible(true)
+    end
+
+    -- Static | Radar
+    if ComboboxValue == 4 then
+      NameChanger_Clantag_Editbox_ref:SetInvisible(false)
+      NameChanger_Clantag_Speed_Slider_ref:SetInvisible(true)
+    end
+
+    -- Minecraft enchantment | Radar
+    if ComboboxValue == 5 then
+      NameChanger_Clantag_Editbox_ref:SetInvisible(true)
+      NameChanger_Clantag_Speed_Slider_ref:SetInvisible(true)
+    end
+
+    -- Radar Exploit
+    if ComboboxValue == 6 then
+      NameChanger_Clantag_Editbox_ref:SetInvisible(true)
+      NameChanger_Clantag_Speed_Slider_ref:SetInvisible(true)
+    end
+  end
+end
+
+-------------------/\-------------------
+
+callbacks.Register("Draw", NameChangerLogicHandler)
+callbacks.Register("Draw", NameChangerMenuHandler)
+callbacks.Register("Unload", function()
+  bForceExit = true
+
+  if bNameWasSaved and NameChanger_Combobox_ref:GetValue() ~= 0 then
+    local pLocalPLayerEnt = entities.GetLocalPlayer()
+
+    if pLocalPLayerEnt == nil then
+      return
+    end
+
+    DisabledClantagHandler()
+  end
+end)
+        -- End of first source. Old names and delay refer only to preview content.
+        function panel.refresh()
+            if panel.mode==cfg.effect then return end
+            panel.mode=cfg.effect
+            panel.visible.text=true
+            panel.visible.tagDelay=false
+            if cfg.effect<=6 then
+                cLastTimeChanged_menu=-1
+                NameChangerMenuHandler()
+            end
+        end
+        function panel.close() bForceExit=true end
+        function panel.off(fixed)
+            SaveRealPlayerName(fixed)
+            return GetRealPlayerName()
+        end
+        function panel.frames(id,config,push,add)
+            letters=config.letters
+            cAnimatedName=table.concat(letters)
+            panel.text=cAnimatedName
+            SaveRealPlayerName(config.fixed)
+            -- Preview strings computed locally; in-game handlers run only via Draw callback.
+            local function fakeStr() return NameChanger_Clantag_Editbox_ref:GetString() end
+            local function staticStr() return NameChanger_Clantag_Editbox_ref:GetString().." "..config.fixed end
+            local function animStr(idx)
+                if idx<=0 then return string.rep(" ",#letters).." "..config.fixed end
+                return table.concat(letters,"",1,idx)..string.rep(" ",#letters-idx).." "..config.fixed
+            end
+            if id==1 then return fakeStr() end
+            if id==2 then
+                local delay=max(30,iround(NameChanger_Clantag_Speed_Slider_ref:GetValue()*1000))
+                push(staticStr(),delay,"classic")
+                local idx,reversing=#letters,false
+                for i=1,2*#letters+1 do
+                    if reversing then
+                        idx=idx+1
+                        if idx>#letters then idx=#letters reversing=false end
+                    else
+                        idx=idx-1
+                        if idx<0 then idx=0 reversing=true end
+                    end
+                    push(animStr(idx),delay,"classic")
+                end
+                return staticStr()
+            end
+            if id==3 then return staticStr() end
+            if id==5 then
+                for i=1,36 do add(GetMagicSymbols(math.random(10,16)),125,"classic") end
+                return panel.text
+            end
+            -- 04 and 06 use a visible decorative text pulse, with no radar actions.
+            local label=id==4 and staticStr() or GetRealPlayerName()
+            local marks={"[.] ","[o] ","[O] ","[o] "}
+            for i=1,20 do add(marks[(i-1)%4+1]..label,225,"classic") end
+            return label
+        end
+        -- Christmas effects (7+): bridge the visual preview to the in-game name.
+        -- Runs alongside NameChangerLogicHandler, which only handles effects 0-6.
+        --
+        -- CRITICAL FIX: CS2 scoreboard/chat do NOT render emoji or multi-byte
+        -- UTF-8 characters in player names. We must sanitize every frame to
+        -- pure ASCII before sending it to the game, otherwise the name looks
+        -- garbled or doesn't change at all (appears "delayed" or "broken").
+        local function sanitizeForGame(s)
+            if type(s) ~= "string" then return "" end
+            -- 1. Replace non-breaking space (\xC2\xA0) with regular space
+            s = s:gsub("\xC2\xA0", " ")
+            -- 2. Strip ALL non-ASCII bytes (removes emoji, UTF-8 multibyte chars)
+            --    Lua 5.1/LuaJIT gsub works on bytes, so [\128-\255] catches
+            --    every byte of any multi-byte UTF-8 sequence.
+            s = s:gsub("[\128-\255]+", "")
+            -- 3. Remove control characters
+            s = s:gsub("%c", " ")
+            -- 4. Collapse multiple spaces into one
+            s = s:gsub("  +", " ")
+            -- 5. Trim leading/trailing whitespace
+            s = s:match("^%s*(.-)%s*$") or ""
+            -- 6. Truncate to CS2 safe name length (40 bytes)
+            if #s > 40 then s = s:sub(1, 40) end
+            return s
+        end
+        function panel.applyGame(text)
+            if bForceExit then return end
+            local ComboboxValue = NameChanger_Combobox_ref:GetValue()
+            if ComboboxValue < 7 then return end
+            if not bNameWasSaved then return end
+            if globals.CurTime() < panel.lastGame then
+                panel.lastGame = globals.CurTime()
+            end
+            if (globals.CurTime() - panel.lastGame) < 0.03 then return end
+            panel.lastGame = globals.CurTime()
+            -- Sanitize: strip emoji/non-ASCII so the name actually shows in CS2
+            local safe = sanitizeForGame(text)
+            if safe and safe ~= "" then
+                SetUserNameAndClantag(safe)
+                bNameWasChanged = true
+            end
+        end
+        return panel
+    end
+    local classic=makeClassic()
+    for i=0,3 do titles[i]=classic.labels[i] end
+    titles[4]="Static + Pulse"
+    titles[5]="Minecraft Enchantment"
+    titles[6]="Radar Pulse"
+    local function sampleBase()
+        local name=clean(text("base"))
+        return name~="" and table.concat(split(name)) or "PLAYER"
+    end
+
+    -- One timeline is built at a time. The normal frame step is 100 ms.
+    local function timeline(id, config)
+        local a=config.letters
+        local n,s=#a,table.concat(a)
+        local frames,total={},0
+        local function icon(emoji,ascii)
+            if config.ascii then return ascii end
+            return emoji
+        end
+        local function push(str,ms,phase)
+            total=total+ms
+            frames[#frames+1]={text=str,stop=total,phase=phase}
+        end
+        local function add(str,ms,phase) push(str,ms*config.step/100,phase) end
+        local function left(k) return table.concat(a,"",1,k) end
+        local function right(k) return table.concat(a,"",k+1,n) end
+        local function gap(k) return string.rep(" ",k) end
+        local function grow()
+            for k=1,n do add(left(k).."|",65) end
+        end
+        -- Local visual formats.
+        local hold=s
+        if id>=1 and id<=6 then
+            hold=classic.frames(id,config,push,add)
+        elseif id==7 then
+            local reverse=config.direction==1
+            local trail=config.smoke==0 and icon("···","...") or "   "
+            local jet=icon("✈️",reverse and "<==" or "==>")
+            for k=12,0,-1 do
+                local before,after=gap(12-k),gap(k)
+                local frame=before..trail..jet..after..s
+                if reverse then frame=s..after..jet..trail..before end
+                add(frame,100/config.flight,"flight")
+            end
+            local blasts={
+                {icon("💥","*BOOM*"),icon("🔥 💥 🔥","** BOOM **")},
+                {icon("⭐","*"),icon("✦  ✨  ✦","* . * . *")},
+                {icon("🎊","<+>"),icon("🎉 🎊 🎉","o ~ + ~ o")}
+            }
+            local burst=blasts[config.blast+1]
+            push(reverse and s..burst[1] or burst[1]..s,config.flash*0.4,"impact")
+            push(burst[2],config.flash*0.6,"impact")
+            if config.scatter==0 then
+                for k=1,5 do
+                    add(table.concat(a,gap(math.min(k,math.max(1,math.floor(32/n))))),80,"scatter")
+                end
+                add(icon("·  ✦  ·",".  *  ."),190)
+            end
+            if config.rebuild==0 then grow()
+            elseif config.rebuild==1 then
+                for k=n-1,0,-1 do add("|"..right(k),65) end
+            end
+        elseif id==8 then
+            for k=0,n do add(gap(k)..icon(k%2==0 and "👻" or "😋",k%2==0 and "[G]" or "[O]")..right(k),150) end
+            add(icon("😴","[zzz]"),400) add(icon("🤧 💨","[ACHOO!]"),230) grow()
+        elseif id==9 then
+            for k=n,0,-1 do add(left(k)..icon(" ↗ 🛸"," ^ [UFO]"),130) end
+            add(icon("✨","*"),340)
+            for k=1,n do add(icon("🛸 ↘ ","[UFO] v ")..left(k),120) end
+        elseif id==10 then
+            local bolt=icon("⚡","[ZAP]")
+            for j=0,2 do
+                local b={}
+                for k=1,n do b[k]=(k-1)%3==j and icon("✦","*") or a[k] end
+                add(bolt.." "..s.." "..bolt,130) add(table.concat(b),130) add(s,250)
+            end
+        elseif id==11 then
+            local snake=icon("🐍","[~S~]")
+            for k=n,0,-1 do add(left(k)..snake..gap(n-k),145) end
+            for k=1,n do add(left(k)..snake,130) end
+        elseif id==12 then
+            for k=1,6 do add(gap(k%2*2)..icon("🎁","[+]"),140) end
+            add(icon("🎉 ✨ 🎉","* + *"),270)
+            for k=1,n do add(icon("🎊 ","* ")..left(k)..icon(" 🎊"," *"),110) end
+        elseif id==13 then
+            for k=0,n do
+                for j=1,3 do
+                    local t=left(k)
+                    for m=k+1,n do t=t..string.char(65+(m*7+j*11+k*5)%26) end
+                    add(icon("🤖 ","[AI] ")..t,62)
+                end
+            end
+        elseif id==14 then
+            for j=1,3 do
+                for k,h in ipairs({"♡","💗","💖","💗"}) do
+                    h=icon(h,({"<3","<<3","<<<3","<<3"})[k])
+                    add(h.." "..s.." "..h,({200,135,190,300})[k])
+                end
+            end
+        elseif id==15 then
+            for k,h in ipairs({"🌑","🌒","🌓","🌔","🌕","🌖","🌗","🌘"}) do
+                add(icon(h,({"[  ]","[C]","[D]","[D]","[@]","[O]","[C]","[C]"})[k]).." "..s..icon(k%2==0 and " ✨" or " ✧"," *"),235)
+            end
+        elseif id==16 then
+            for k=n,0,-1 do
+                add(left(k)..icon(k%2==0 and "🦖" or "🦕",k%2==0 and "[R]" or "[R]")..gap(n-k),125)
+            end
+            add(icon("🦖  💭","[R] ..."),220)
+            add(icon("🥚  🥚  🥚","(o) (o) (o)"),310)
+            for k=1,n do add(left(k)..icon("🐣","(^)"),95) end
+        elseif id==17 then
+            for k=3,1,-1 do add(tostring(k).."   "..icon("🏁","|#|"),260) end
+            for k=n,0,-1 do
+                add(icon("🏁 ","|#| ")..gap(k)..icon("🏎️","<==")..right(k),90)
+            end
+            add(icon("🏆 ","[1] ")..s,420)
+        elseif id==18 then
+            for k=1,n do
+                add(left(k-1)..icon("✨🪄","* /")..gap(n-k),125)
+                add(left(k)..icon(" ✧"," +")..gap(n-k),85)
+            end
+            add(icon("🌟 ","* ")..s..icon(" 🌟"," *"),320)
+        elseif id==19 then
+            local web,spider=icon("🕸️","[#]"),icon("🕷️","[@]")
+            for k=0,n do add(web:rep(k)..spider..right(k),125) end
+            add(web:rep(n),240)
+            for k=n-1,0,-1 do add(web:rep(k)..right(k),100) end
+        elseif id==21 then
+            local pool="7X#920%4D1A8+"
+            for k=1,16 do
+                local line={}
+                for j=1,n do
+                    local at=1+(k*7+j*5)%#pool
+                    local resolved=j*12<=n*k
+                    if k==14 and j%2==1 then resolved=false end
+                    line[j]=resolved and a[j] or pool:sub(at,at)
+                end
+                add(table.concat(line)..(k%2==0 and "_" or " "),88)
+            end
+        end
+        -- CONTINUOUS MODE: No long pause between loops.
+        -- - Single-frame effects (Fake Name, Static: total < 50ms) get 200ms
+        --   minimum so they remain visible.
+        -- - Multi-frame effects get only 1ms hold so they restart instantly
+        --   and play seamlessly forever.
+        -- - Speed slider affects everything (hold included), so faster speed
+        --   = faster restart too.
+        -- - User's duration/gap settings are IGNORED for hold to guarantee
+        --   continuous playback with zero gap in the timeline.
+        push(hold, total < 50 and 200 or 1, "hold")
+        return frames,total
+    end
+
+    -- Keep playlists and random selection independent of other scripts.
+    local function sequence(mode,play)
+        if play~=2 then return {mode} end
+        local list={}
+        for number in text("order"):gmatch("%d+") do
+            local id=tonumber(number)
+            if id and id>=1 and id<=21 then list[#list+1]=id end
+            if #list>=32 then break end
+        end
+        if #list==0 then
+            for i=1,21 do if i~=20 then list[#list+1]=i end end
+        end
+        return list
+    end
+    local function choose(slot)
+        local id=state.list[slot]
+        if id==20 then
+            state.seed=(state.seed*48271)%2147483647
+            local index=state.seed%14
+            id=index==13 and 21 or index+7
+            if id==state.id then
+                index=(index+1)%14
+                id=index==13 and 21 or index+7
+            end
+        end
+        state.id,state.slot=id,slot
+        state.frames,state.length=timeline(id,state.config)
+        state.index=1
+    end
+    local keys={"tagDelay","step","duration","gap","style","direction","flight","blast",
+                "flash","smoke","scatter","rebuild","place"}
+    local function update(mode,play,now)
+        if mode==0 then
+            state.id,state.restart,state.elapsed,state.length=0,true,0,1
+            state.previous=now
+            return classic.off(sampleBase()),"off"
+        end
+        local config=state.config
+        local str=text("text")
+        local fixed=text("base")
+        local order=play==2 and text("order") or ""
+        local changed=state.restart or not config or mode~=state.mode or play~=state.play
+            or str~=state.str or order~=state.order or fixed~=state.fixed
+        if not changed then
+            for _,k in ipairs(keys) do
+                if config[k]~=value(k) then changed=true break end
+            end
+        end
+        if changed then
+            config={}
+            for _,k in ipairs(keys) do config[k]=value(k) end
+            config.ascii=true  -- Always ASCII: emoji don't render in CS2 names
+            config.letters=split(clean(str))
+            if #config.letters==0 then config.letters=split("MAHAN") end
+            config.fixed=sampleBase()
+            state.config,state.str,state.fixed,state.order=config,str,fixed,order
+            state.mode,state.play,state.list=mode,play,sequence(mode,play)
+            state.restart,state.elapsed,state.previous=false,0,now
+            state.loops=0
+            if not state.seeded then
+                state.seed=73+math.floor(math.abs(now)*1000)%100000
+                state.seeded=true
+            end
+            choose(1)
+        end
+        local dt=math.max(0,now-state.previous)
+        state.previous=now
+        if value("pause")==0 then
+            state.elapsed=state.elapsed+dt*1000*value("speed")
+        end
+        if play==1 then
+            state.elapsed=math.min(state.elapsed,state.length)
+        elseif state.elapsed+1e-6>=state.length then
+            -- A long interruption cannot force unbounded re-generation.
+            for i=1,16 do
+                if state.elapsed+1e-6<state.length then break end
+                state.elapsed=math.max(0,state.elapsed-state.length)
+                state.loops=state.loops+1
+                if (#state.list>1 or state.list[1]==20) and state.loops>=cfg.repeatCount then
+                    state.loops=0
+                    choose(state.slot%#state.list+1)
+                else
+                    state.index=1
+                end
+            end
+            state.elapsed=state.elapsed%state.length
+        end
+        local frames=state.frames
+        while state.index<#frames and state.elapsed+1e-6>=frames[state.index].stop do
+            state.index=state.index+1
+        end
+        local f=frames[state.index]
+        local line=f.text
+        if state.id>=7 and config.place==1 then line=line.." "..config.fixed
+        elseif state.id>=7 and config.place==2 then line=config.fixed.." "..line end
+        local before=state.index==1 and 0 or frames[state.index-1].stop
+        state.framePart=clamp((state.elapsed-before)/max(1,f.stop-before),0,1)
+        return line,f.phase
+    end
+
+    -- Continuous name changer: advances the timeline and applies the in-game
+    -- name EVERY frame, regardless of whether the menu is open or closed.
+    -- This fixes the bug where effects 7+ stopped when the menu was hidden.
+    -- Effects 0-6 are still handled by NameChangerLogicHandler (registered inside
+    -- makeClassic). Effects 7+ are applied here via classic.applyGame().
+    local function continuousUpdate(now)
+        if bForceExit or state.closed or state.failed then return end
+        local s,phase=update(cfg.effect,cfg.play,now)
+        state.frameText=s or ""
+        state.framePhase=phase or "hold"
+        -- Apply the current frame to the in-game name for effects 7+.
+        -- classic.applyGame internally rate-limits to 30ms and checks bNameWasSaved.
+        classic.applyGame(s)
+    end
+
+    -- All drawing coordinates use a 960 x 720 reference surface.
+    local W,H=960,720
+    local X,Y,S,sw,sh=0,0,1,960,720
+    local function px(x) return iround(X+x*S) end
+    local function py(y) return iround(Y+y*S) end
+    local C={ bg=0x0d1b20,card=0x14282c,well=0x0e2025,raised=0x21393d,
+        edge=0x30494d,bright=0xfcfaf1,muted=0xacc4c5,dim=0x82a0a5,
+        red=0xf05a62,wine=0xb63248,gold=0xffd38a,mint=0x86e2bd,ice=0xa6d9fc }
+    local accents={C.mint,C.ice,0xe2c1ff,C.gold}
+    local function accent() return accents[cfg.color+1] end
+    local lastColor,lastAlpha
+    local function tint(v,a)
+        a=a or 255
+        if lastColor==v and lastAlpha==a then return end
+        draw.Color(floor(v/65536)%256,floor(v/256)%256,v%256,clamp(iround(a),0,255))
+        lastColor,lastAlpha=v,a
+    end
+    local function rect(x,y,w,h,col,alpha)
+        if w<=0 or h<=0 then return end
+        local x1,y1=px(x),py(y)
+        tint(col,alpha)
+        draw.FilledRect(x1,y1,max(x1+1,px(x+w)),max(y1+1,py(y+h)))
+    end
+    local function block(x,y,w,h,col,a)
+        if w<10 or h<10 then return rect(x,y,w,h,col,a) end
+        rect(x+3,y,w-6,1,col,a)
+        rect(x+1,y+1,w-2,2,col,a)
+        rect(x,y+3,w,h-6,col,a)
+        rect(x+1,y+h-3,w-2,2,col,a)
+        rect(x+3,y+h-1,w-6,1,col,a)
+    end
+    local function line(x,y,u,v,col,a)
+        if draw.Line then
+            tint(col,a)
+            draw.Line(px(x),py(y),px(u),py(v))
+        else
+            local m=max(1,iround(max(math.abs(u-x),math.abs(v-y))))
+            for k=0,m do rect(x+(u-x)*k/m,y+(v-y)*k/m,1,1,col,a) end
+        end
+    end
+    local fonts={}
+    local function font(size,bold,special)
+        if not (draw.CreateFont and draw.SetFont) then return end
+        local family=special or "Segoe UI"
+        local n=max(8,iround(size*S))
+        local key=family..n..(bold and "b" or "r")
+        if fonts[key]==nil then
+            local ok,f=pcall(draw.CreateFont,family,n,bold and 700 or 400)
+            fonts[key]=ok and f or false
+        end
+        if fonts[key] then draw.SetFont(fonts[key]) end
+    end
+    local function label(x,y,s,sz,col,bold,align,special,maxw)
+        if s==nil then s="" end
+        font(sz,bold,special)
+        local w,h=draw.GetTextSize(s)
+        if maxw and w>maxw*S then
+            -- Abbreviate on cluster boundaries without changing the source text.
+            local a=split(s)
+            while #a>0 and w>maxw*S do
+                a[#a]=nil
+                s=table.concat(a).."..."
+                w,h=draw.GetTextSize(s)
+            end
+        end
+        tint(col)
+        local off=align=="center" and w/2 or (align=="right" and w or 0)
+        draw.Text(iround(px(x)-off),iround(py(y)-h/2),s)
+    end
+    local function sparkle(x,y,r,c,a)
+        rect(x-r,y,2*r+1,1,c,a)
+        rect(x,y-r,1,2*r+1,c,a)
+        rect(x-1,y-1,3,3,c,a)
+    end
+    local function pip(x,y,r,c,a)
+        rect(x-r+1,y-r,2*r-2,r*2,c,a)
+        rect(x-r,y-r+1,1,r*2-2,c,a)
+        rect(x+r-1,y-r+1,1,r*2-2,c,a)
+    end
+    local palette={s=0xedfaf6,i=0x9bcbd8,b=0x50768d,d=0x15333b,t=0x237359,
+        g=0x359b72,k=0x135348,r=0xe14a4d,h=0x982c3d,y=0xffd178,o=0xf8924c,
+        m=0x865049,n=0x5a3839,f=0xf6b99c,l=0xfffbdf}
+    -- Pack handcrafted pixel rows into horizontal runs once, at load time.
+    local function sprite(rows)
+        local runs={}
+        for i,row in ipairs(rows) do
+            local j=1
+            while j<=#row do
+                local c=row:sub(j,j)
+                local k=j+1
+                while k<=#row and row:sub(k,k)==c do k=k+1 end
+                if palette[c] then runs[#runs+1]={j-1,i-1,k-j,palette[c]} end
+                j=k
+            end
+        end
+        return function(x,y,z,flip)
+            for _,r in ipairs(runs) do
+                local u=flip and #rows[1]-r[1]-r[3] or r[1]
+                rect(x+u*z,y+r[2]*z,r[3]*z,z,r[4])
+            end
+        end
+    end
+    local santa=sprite{
+        ".......rrrrr....",".....rrrrrrrr...","....rrrrr.hrrr..",
+        "...rrrrrrr..h.ss","..rrrrrrrrrr..ss","..ssssssssss....",
+        ".issssssssssi...",".ssffffffffss...",".ssfdffffdfss...",
+        ".ssffffffffss...",".sffrrffrrffs...",".isssffffsssi...",
+        "..ssslssllss....","...ssssssssi....","....isssssi.....","......sis......."}
+    local tree=sprite{
+        "........y........",".......yyy.......","........y........",
+        ".......sss.......",".......igi.......","......tgggt......",
+        ".....tggyrgt.....",".....sssgiss.....","......tgggt......",
+        ".....gggirgk.....","....gyrggggtk....","...sggggtyttis...",
+        "...ssigggtisss...","....gggggggtk....","...ggyrggigtkk...",
+        "..ggggggggrttkk..",".sgggtgyttttttis.",".ssigggggtkkkiss.",
+        "...ggggrggytkk...","..ggigtgttttgkk..",".tgggyrgttrttttk.",
+        "sssgggtttttttkkis","...iiittkkkkii...",".......mmn.......",
+        ".......mmn......."}
+    local house=sprite{
+        "..................ss......","..................mn......",
+        "..........ssssssssmnss....",".........ssssssssssssss...",
+        "........ssrrrsssssssssss..",".......ssrhhrrsssssssssss.",
+        "......ssrhmnnrrsssssssssss",".....ssrhnmnnmrrrhhhhhhhhh",
+        "......hnmmmmmmmnmmmmmmmn..","......hnmlylymmnmmlylymn..",
+        "......hnmyoyommnmmyoyomn..","......hnmmmmmmmnmmmmmmmn..",
+        "......hnmnnmmnmnmmmmmmmn..","......hnmnddnnmnmmlylymn..",
+        "......hnmnddynmnmmyoyomn..","......hnmnddnnmnmmmmmmmn..",
+        "....sssssssssssssssssssss."}
+    local plane=sprite{
+        "......rr..............",".......rs.............","........ss............",
+        ".........ss...........","rr.......sss..........",".rs......isss...sss...",
+        ".rssssssssssssssbbss..","..sssssssssssssssssssi","...rrriiiiiiiiiiirrr..",
+        ".........isss.........","........isss..........",".......isss...........",
+        "......rrr............."}
+    local function present(x,y,z,c)
+        rect(x,y,z,z*.78,c)
+        rect(x-1,y,z+2,z*.22,c)
+        rect(x+z*.39,y,z*.22,z*.78,C.gold)
+        rect(x+z*.2,y-z*.19,z*.24,z*.19,C.gold)
+        rect(x+z*.56,y-z*.19,z*.24,z*.19,C.gold)
+    end
+    local function garland(t)
+        if cfg.lights==1 then return end
+        local lastX,lastY
+        for i=0,24 do
+            local x=346+i*19
+            local y=9+22*math.abs(sin(pi*i/12))
+            if lastX then line(lastX,lastY,x,y,0x59867c) end
+            lastX,lastY=x,y
+            if i%2==1 then
+                local light=({C.red,C.gold,C.mint,C.ice})[1+floor(i/2)%4]
+                rect(x-1,y,2,5,0x6d9387)
+                pip(x,y+9,8,light,26+17*sin(t*2+i))
+                pip(x,y+9,4,light)
+                rect(x-2,y+7,2,3,C.bright,195)
+            end
+        end
+    end
+    local function pine(x,y,height,col)
+        for i=1,5 do
+            local a=height*i*0.061
+            rect(x-a,y-height+i*height*0.16,2*a,height*0.19,col)
+        end
+    end
+    local function sky(t)
+        local shades={0x10243d,0x132b46,0x17334e,0x1a3954,0x1e435d,
+            0x214c64,0x23566d,0x2a6176,0x376f83,0x57879a,0x608ca2}
+        for i,c in ipairs(shades) do rect(282,82+(i-1)*19,660,19,c) end
+        -- A stepped crescent cut directly into the sky.
+        for i=-10,10 do
+            local span=floor(math.sqrt(110-i*i))
+            local cut=102-(i+3)*(i+3)
+            local start=cut<0 and -span or max(-span,floor(math.sqrt(cut))-4)
+            if span>start then
+                rect(856+start*2,137+2*i,(span-start)*2+1,2,0xffebc1)
+            end
+        end
+        for i=0,13 do
+            local x=300+i*46
+            local h=28+(i*31)%49
+            pine(x,269,h,0x22495e)
+            pine(x+19,277,26+(i*17)%38,0x123a46)
+        end
+        rect(282,270,660,24,0x8bbaca)
+        for i=0,32 do
+            local yy=270+5*sin(i*.41)
+            rect(282+i*20,yy,20,294-yy,0xd4e9ea)
+            rect(282+i*20,yy,20,4,0xf1f6ed)
+        end
+        for i=1,6 do
+            sparkle(318+(i*121)%586,122+(i*71)%48,2+i%2,C.bright,146+70*sin(i+t))
+        end
+        for i=0,3 do
+            local f=(t*0.42+i*.25)%1
+            pip(893+f*15+3*sin(f*6),215-f*35,3+floor(f*3),C.bright,110-95*f)
+        end
+        house(822,209,4)
+        tree(784,221,2)
+        tree(303,171,4)
+        sparkle(337,173,7,C.gold,200+45*sin(t*3))
+        present(358,255,25,C.red)
+        present(378,263,18,0x2b9976)
+        present(304,260,22,0xc63854)
+        if cfg.snow>0 then
+            for i=1,42*cfg.snow do
+                local u=288+((i*79.51+7*sin(t+i))%642)
+                local y=121+((i*41.7+t*(8+i%12))%160)
+                local r=1+i%3
+                rect(u,y,r,r,C.bright,90+(i%5)*31)
+            end
+        end
+    end
+
+    -- Control definitions are shared by the drawing surface and compact fallback.
+    local names={
+        text="Display text",base="Fixed name",tagDelay=classic.speedName,order="Playlist IDs",play="Playback",
+        place="Tag position",pause="Player",style="Symbols",speed="Speed",size="Text size",
+        step="Frame delay",duration="Minimum duration",gap="Repeat delay",repeatCount="Cycles per item",
+        color="Accent",spot="Minimized overlay",snow="Snowfall",lights="Christmas lights",
+        direction="Flight direction",flight="Flight speed",smoke="Smoke trail",blast="Burst style",
+        scatter="Scatter letters",flash="Burst duration",rebuild="Rebuild text",font="Typeface"
+    }
+    local choices={
+        play={"Loop","Play once","Playlist"}, place={"Text only","Prefix","Suffix"},
+        pause={"Playing","Paused"},style={"Emoji","ASCII"},color={"Evergreen","Ice blue","Lilac","Gold"},
+        spot={"Off","Top center","Top left","Bottom center"},snow={"Off","Light","Heavy"},
+        lights={"On","Off"},direction={"Left to right","Right to left"},smoke={"On","Off"},
+        blast={"Fire","Stars","Confetti"},scatter={"On","Off"},rebuild={"Typewriter","Reverse","Instant"},
+        font={"Sans","Mono"}
+    }
+    local ranges={ tagDelay=classic.range,speed={0.5,3,0.25,"%.2fx"},step={40,250,10,"%d ms"},duration={1,15,0.5,"%.1f s"},
+        gap={0,4,0.1,"%.1f s"},repeatCount={1,6,1,"%d"},size={16,44,2,"%d px"},
+        flight={0.5,3,0.25,"%.2fx"},flash={100,1200,50,"%d ms"} }
+    local pages={
+        {"General","text","base","play","place","order","style"},
+        {"Timing","speed","step","duration","gap","repeatCount","pause"},
+        {"Style","color","size","snow","lights","spot","font"},
+        {"Airplane","direction","flight","smoke","blast","flash","scatter"},
+        {"Rebuild","rebuild","scatter","duration","gap","step","style"},
+        {"Server"},
+        {"Preview","tagDelay"}
+    }
+    local function selectMode(id)
+        cfg.effect=id
+        if id<=6 and (state.tab==4 or state.tab==5) then state.tab=1 end
+        if cfg.play==2 then cfg.play=0 end
+        cfg.pause=0
+        state.restart=true
+        state.edit=nil
+    end
+    local function restart()
+        cfg.pause=0
+        state.restart=true
+    end
+    local function togglePause()
+        if cfg.play==1 and state.elapsed>=state.length then restart()
+        else cfg.pause=1-cfg.pause end
+    end
+    local function change(k,delta)
+        if choices[k] then cfg[k]=(cfg[k]+delta)%#choices[k]
+        elseif ranges[k] then
+            local r=ranges[k]
+            cfg[k]=clamp(iround((cfg[k]+delta*r[3])*100)/100,r[1],r[2])
+        end
+    end
+    local function fieldValue(k)
+        if choices[k] then return choices[k][1+cfg[k]] end
+        if ranges[k] then return string.format(ranges[k][4],cfg[k]) end
+        if cfg[k]=="" then return k=="order" and "All effects" or k=="base" and "PLAYER" or "MAHAN" end
+        return cfg[k]
+    end
+    local mx,my,pressed=-1,-1,false
+    local function hover(x,y,w,h)
+        return mx>=x and my>=y and mx<x+w and my<y+h
+    end
+    local function clicked(x,y,w,h)
+        if pressed and hover(x,y,w,h) then pressed=false return true end
+        return false
+    end
+    local function button(x,y,w,h,title,selected)
+        local hot=hover(x,y,w,h)
+        block(x,y,w,h,selected and accent() or hot and C.edge or C.raised)
+        label(x+w/2,y+h/2,title,15,selected and C.bg or C.bright,true,"center")
+        return clicked(x,y,w,h)
+    end
+    local function stepbox(x,y,w,k)
+        block(x,y,w,34,C.well)
+        local left,right=hover(x,y,36,34),hover(x+w-36,y,36,34)
+        if left then block(x,y,36,34,C.edge) end
+        if right then block(x+w-36,y,36,34,C.edge) end
+        local numeric=ranges[k]~=nil
+        label(x+18,y+16,numeric and "-" or "<",17,accent(),true,"center")
+        label(x+w-18,y+16,numeric and "+" or ">",17,accent(),true,"center")
+        label(x+w/2,y+17,fieldValue(k),15,C.bright,true,"center",nil,w-70)
+        if clicked(x,y,36,34) then change(k,-1)
+        elseif clicked(x+36,y,w-36,34) then change(k,1) end
+    end
+    local function field(k,x,y)
+        if not k then return end
+        label(x,y,names[k],14,C.muted,false)
+        if choices[k] or ranges[k] then stepbox(x,y+15,297,k)
+        else
+            local hot=hover(x,y+15,297,34)
+            block(x,y+15,297,34,hot and C.raised or C.well)
+            label(x+12,y+32,fieldValue(k),15,C.bright,true,nil,nil,231)
+            label(x+282,y+32,"Edit",13,accent(),true,"right")
+            if clicked(x,y+15,297,34) then
+                state.edit=k
+                state.buffer=cfg[k]
+                state.lower=false
+            end
+        end
+    end
+    -- Pointer-only editor. It does not read the system keyboard or clipboard.
+    local function keypad()
+        local k=state.edit
+        label(303,413,names[k],16,accent(),true)
+        if k=="order" then label(920,413,"01-21  /  separate IDs with commas",13,C.muted,false,"right") end
+        block(303,432,618,37,C.well)
+        local shown=state.buffer
+        if #shown>45 then
+            local arr=split(shown)
+            shown="..."..table.concat(arr,"",max(1,#arr-39),#arr)
+        end
+        label(316,450,shown.."|",16,C.bright,true,nil,"Consolas",585)
+        local rows={"1234567890","QWERTYUIOP","ASDFGHJKL-","ZXCVBNM_., "}
+        if k=="order" then rows={"1234567890",","} end
+        for i,row in ipairs(rows) do
+            row=row:gsub(" ","")
+            if state.lower then row=row:lower() end
+            for j=1,#row do
+                local c=row:sub(j,j)
+                if button(303+(j-1)*62,477+(i-1)*36,58,31,c) and #state.buffer<(k=="order" and 90 or 28) then
+                    state.buffer=state.buffer..c
+                end
+            end
+        end
+        if k~="order" then
+            if button(303,622,91,29,"Aa") then state.lower=not state.lower end
+            if button(400,622,189,29,"Space") and #state.buffer<28 then state.buffer=state.buffer.." " end
+        else
+            label(610,566,"Example: 07,11,09",16,C.muted,false,"center")
+        end
+        if button(596,622,146,29,"Backspace") then
+            local a=split(state.buffer)
+            a[#a]=nil
+            state.buffer=table.concat(a)
+        end
+        if button(750,622,170,29,"Clear") then state.buffer="" end
+        if button(303,659,300,33,"Cancel") then state.edit=nil end
+        if button(611,659,309,33,"Apply",true) then
+            cfg[k]=state.buffer
+            if k=="order" then
+                cfg.play=2
+                if cfg.effect==0 then cfg.effect=7 end
+            end
+            state.edit=nil
+            restart()
+        end
+    end
+    -- Solo LAN: only explicit controls can issue the plugin's own command.
+    -- Untrusted text is always hex, never part of a command line as written.
+    local function encodeName(key)
+        local raw=clean(text(key))
+        if raw=="" then raw="MAHAN" end
+        if #raw>40 or raw:find('[;"\\<>]') or raw:sub(1,1)=="#" then return nil end
+        return (raw:gsub(".",function(c) return string.format("%02X",c:byte()) end))
+    end
+    local function payload()
+        if cfg.effect==0 then return "off" end
+        local a,b=encodeName("text"),encodeName("base")
+        if not a or not b then return nil end
+        local list=sequence(cfg.effect,cfg.play)
+        local ids={}
+        for _,v in ipairs(list) do ids[#ids+1]=string.format("%d",v) end
+        local fields={cfg.effect,cfg.speed*100,cfg.play,cfg.place,cfg.style,cfg.step,
+            cfg.duration*10,cfg.gap*10,cfg.repeatCount,cfg.direction,cfg.flight*100,
+            cfg.blast,cfg.flash,cfg.smoke,cfg.scatter,cfg.rebuild,cfg.pause}
+        for i,v in ipairs(fields) do fields[i]=string.format("%d",iround(v)) end
+        return table.concat({"v1",table.concat(fields,"."),a,b,table.concat(ids,".")}," ")
+    end
+    local function serverAction(action)
+        local data
+        if action=="apply" or action=="print" then data=payload()
+        elseif action=="off" or action=="status" or action=="resume" or action=="pause" then
+            data=action
+        end
+        if not data or #data>360 or not data:match("^[a-zA-Z0-9%. ]+$") then
+            state.notice="Check both names. Use plain text, up to 40 UTF-8 bytes each."
+        else
+            local command="css_makia "..data
+            local sent=false
+            if action~="print" then
+                sent=pcall(function()
+                    assert(client and type(client.Command)=="function")
+                    assert(client.Command(command,true)~=false)
+                end)
+            end
+            if sent then
+                state.notice="Command sent. Check chat or the game console for confirmation."
+            else
+                print(command)
+                state.notice="Command printed. Run it in your local CS2 console."
+            end
+        end
+        state.noticeUntil=clock()+9
+        print("[makia lua] "..state.notice)
+    end
+    local function serverPage()
+        if state.notice and clock()>state.noticeUntil then state.notice=nil end
+        label(304,468,"SOLO LAN",14,accent(),true)
+        label(920,468,"Makia Solo   /   CounterStrikeSharp",14,C.muted,false,"right")
+        block(303,488,618,56,C.well)
+        local mode=cfg.effect==0 and "Restore original name" or
+            (cfg.play==2 and "Playlist" or number(cfg.effect).."   "..titles[cfg.effect])
+        label(318,516,mode,16,C.bright,true,nil,nil,264)
+        label(906,516,fieldValue("text").."    /    "..fieldValue("style").."    /    "..fieldValue("speed"),
+            14,C.ice,true,"right",nil,285)
+        if button(303,555,229,37,cfg.effect==0 and "Restore name" or "Apply to scoreboard",true) then
+            serverAction("apply")
+        end
+        if button(540,555,187,37,"Check server") then serverAction("status") end
+        if button(735,555,186,37,"Print command") then serverAction("print") end
+        if button(303,601,148,34,"Pause server FX") then serverAction("pause") end
+        if button(459,601,148,34,"Resume FX") then serverAction("resume") end
+        if button(615,601,306,34,"Stop and restore name") then serverAction("off") end
+        label(304,657,state.notice or "Choose an effect, then apply it to your local server.",14,
+            state.notice and C.gold or C.muted,false,nil,nil,614)
+        label(304,682,"Insert hides this panel. Server playback continues until you stop it.",13,C.dim)
+    end
+    -- A scoreboard-shaped row inside the panel. Every value is a sample.
+    local function noteField(x,y,title,content)
+        label(x,y,title,14,C.muted,false)
+        block(x,y+15,297,34,C.well)
+        label(x+12,y+32,content,14,C.dim,false,nil,nil,275)
+    end
+    local function preview(sample)
+        local id=state.id or cfg.effect
+        label(304,465,"SCOREBOARD SAMPLE",14,accent(),true)
+        label(920,465,"LOCAL ONLY",13,C.gold,true,"right")
+        block(303,485,618,90,C.well)
+        label(321,503,"#",13,C.dim,true)
+        label(380,503,"PLAYER NAME",13,C.dim,true)
+        label(898,503,"SCORE",13,C.dim,true,"right")
+        rect(312,518,600,1,C.edge)
+        block(311,523,602,43,0x293b39)
+        rect(311,523,3,43,C.gold)
+        label(324,544,"1",15,C.gold,true)
+        block(342,530,28,28,C.wine)
+        label(356,544,"M",16,C.bright,true,"center")
+        local face=cfg.style==0 and sample:find("[\128-\255]") and "Segoe UI Emoji" or "Consolas"
+        label(381,544,sample,20,C.gold,true,nil,face,450)
+        label(898,544,"0",16,C.bright,true,"right","Consolas")
+        label(305,596,id<=6 and classic.caption or "NameFX",14,C.muted,true)
+        local source=classic.labels[id] or titles[id]
+        if id>=4 and id<=6 then source=source.."   /   Radar off" end
+        label(920,596,source,14,C.ice,false,"right",nil,390)
+        if not classic.visible.text then
+            block(303,617,197,35,C.well)
+            label(402,634,cfg.effect==5 and "Random letters" or "Fixed name only",14,C.dim,false,"center")
+        elseif button(303,617,197,35,"Edit name",true) then
+            state.edit="text"
+            state.buffer=cfg.text
+            state.lower=false
+        end
+        if button(509,617,196,35,"Edit fixed name") then
+            state.edit="base"
+            state.buffer=cfg.base
+            state.lower=false
+        end
+        if button(714,617,207,35,"General settings") then state.tab=1 end
+        label(304,679,"This sample uses your text. Your game name and radar stay unchanged.",13,C.dim,false,nil,nil,615)
+    end
+
+    local function controls(sample)
+        block(282,390,660,313,C.card)
+        if state.edit then keypad() return end
+        for i,page in ipairs(pages) do
+            local x=300+(i-1)*92
+            local col=i==state.tab and accent() or hover(x,398,88,37) and C.bright or C.muted
+            label(x+44,417,page[1],15,col,true,"center")
+            if i==state.tab then rect(x+6,437,76,3,col) end
+            if clicked(x,398,88,39) then
+                state.tab=i
+                if (i==4 or i==5) and (cfg.effect~=7 or cfg.play==2) then selectMode(7) end
+            end
+        end
+        rect(302,440,620,1,C.edge)
+        if state.tab==6 then serverPage() return end
+        classic.refresh()
+        if state.tab==7 then preview(sample) return end
+        local tab=pages[state.tab]
+        for i=0,5 do
+            local k=tab[i+2]
+            local x,y=303+(i%2)*320,462+floor(i/2)*72
+            if state.tab==1 and k=="text" and not classic.visible.text then
+                noteField(x,y,"Display text",cfg.effect==5 and "Random letters" or "Fixed name only")
+            elseif state.tab==1 and k=="place" and classic.visible.tagDelay then
+                field("tagDelay",x,y)
+            elseif state.tab==1 and k=="place" and cfg.effect<=6 then
+                noteField(x,y,classic.caption,classic.labels[cfg.effect])
+            else field(k,x,y) end
+        end
+        local desc={
+            "Select a mode, then open Preview to see a sample scoreboard row.",
+            "Duration includes a final hold. Playback speed scales the whole sequence.",
+            "Minimized overlay applies only to the minus button. Insert hides everything.",
+            "Airplane Impact   /   Change the flight or burst to replay the animation.",
+            "Airplane Impact   /   Choose how the letters return after impact.",
+            "Apply the current effect to your local server via the css_makia command.",
+            "This sample uses your text. Your game name and radar stay unchanged."
+        }
+        if state.tab==1 then
+            if cfg.effect==2 then desc[1]="Animation speed sets the delay per letter. Speed above scales playback."
+            elseif cfg.effect>=4 and cfg.effect<=6 then desc[1]="Radar is off. Only a local text animation plays."
+            elseif cfg.effect==0 then desc[1]="Effects are off. The sample shows the fixed name." end
+        end
+        label(304,678,desc[state.tab],13,C.dim,false,nil,nil,614)
+    end
+    local function nav()
+        block(18,82,248,621,C.card)
+        label(35,106,"TAGS  /  EFFECTS",14,C.muted,true)
+        label(248,106,"22",14,C.muted,true,"right","Consolas")
+        rect(31,124,222,1,C.edge)
+        for id=0,21 do
+            local y=130+id*25.5
+            local active=id==cfg.effect
+            local hot=hover(26,y,232,25)
+            if active or hot then block(26,y,232,25,active and C.wine or C.raised) end
+            label(36,y+12,number(id),13,active and 0xffd7d0 or C.dim,true,nil,"Consolas")
+            label(68,y+12,titles[id],15,active and C.bright or 0xd7e6e6,active,nil,nil,165)
+            if active then
+                for j=0,2 do
+                    local a=cfg.pause==1 and 3 or 3+floor(8*math.abs(sin(state.elapsed*.004+j)))
+                    rect(237+4*j,y+17-a,2,a,C.bright)
+                end
+            end
+            if clicked(26,y,232,25.5) then selectMode(id) end
+        end
+    end
+    local function transport()
+        block(282,306,660,72,C.card)
+        if button(298,323,42,37,"<") then selectMode((cfg.effect+21)%22) end
+        local stopped=cfg.play==1 and state.elapsed>=state.length
+        local action=stopped and "Replay" or cfg.pause==1 and "Play" or "Pause"
+        if button(348,323,105,37,action,true) then
+            if cfg.effect==0 then selectMode(7) else togglePause() end
+        end
+        if button(461,323,42,37,">") then selectMode((cfg.effect+1)%22) end
+        if button(511,323,95,37,"Restart") then restart() end
+        label(701,342,"Speed",14,C.muted,false,"right")
+        stepbox(716,324,206,"speed")
+    end
+
+    local function showName(x,y,s,size,limit,face)
+        if not face then face=cfg.font==1 and "Consolas" or "Segoe UI" end
+        font(size,true,face)
+        local width=draw.GetTextSize(s)
+        if width>S*limit then
+            size=max(12,floor(size*S*limit/max(1,width)))
+        end
+        label(x+1,y+3,s,size,0x132337,true,"center",face,limit)
+        label(x,y,s,size,C.bright,true,"center",face,limit)
+    end
+    local function hero(t,lineText,phase)
+        sky(t)
+        local active=state.id or 0
+        local tag=number(active).."   /   "..titles[active]
+        label(298,104,tag,15,0xe1f6fe,true)
+        local status=active==0 and "OFF" or cfg.pause==1 and "PAUSED" or
+            (cfg.play==1 and state.elapsed>=state.length) and "DONE" or "PREVIEW"
+        label(923,104,status,13,C.mint,true,"right")
+        local tx,ty=612,182
+        if active==7 and phase=="flight" then
+            local rev=cfg.direction==1
+            local side=rev and -1 or 1
+            local p=(state.index-1+state.framePart)/13
+            local name=table.concat(state.config.letters)
+            if cfg.place==1 then name=name.." "..state.config.fixed
+            elseif cfg.place==2 then name=state.config.fixed.." "..name end
+            tx=612+side*32
+            showName(tx,ty,name,cfg.size,325)
+            local edge=min(162,(draw.GetTextSize(name))/max(1,S)/2)
+            local endx=tx-side*(edge+20)
+            local startx=612-side*226
+            local cx=startx+(endx-startx)*p
+            local cy=ty-sin(pi*p)*24
+            if cfg.smoke==0 then
+                for k=1,5 do
+                    pip(cx-side*(22+6*k),cy+sin(k+p*13)*2,2+floor(k/2),0xe5f1ee,173-26*k)
+                end
+            end
+            plane(cx-22,cy-13,2,rev)
+        elseif active==7 and phase=="impact" then
+            local k=(state.index==14 and 0.4*state.framePart or 0.4+0.6*state.framePart)
+            local colors=cfg.blast==0 and {0xff7c46,0xffdb89,0xffedba} or
+                cfg.blast==1 and {0x93c8fc,0xf5fafa,C.gold} or {C.red,C.ice,C.mint,C.gold}
+            for j=1,24 do
+                local a=j*pi/12
+                local r=9+(28+j%5*18)*k
+                local u,v=tx+math.cos(a)*r,ty+math.sin(a)*r*.65
+                local c=colors[j%#colors+1]
+                if cfg.blast==1 then sparkle(u,v,4,c)
+                elseif cfg.blast==2 then rect(u,v,4,7,c)
+                else
+                    line(tx+cos(a)*r*.48,ty+sin(a)*r*.32,u,v,c)
+                    pip(u,v,3+(j%3),c)
+                end
+            end
+            sparkle(tx,ty,16,0xfff7b9)
+        elseif active==7 and phase=="scatter" then
+            local a=state.config.letters
+            local u=clamp((state.index-16+state.framePart)/5,0,1)
+            local space=min(450/max(1,#a),cfg.size*.66+u*29)
+            if #a<=16 then
+                for i,c in ipairs(a) do
+                    local rise=sin(i*7.1+3.2)*31*u+19*u*u
+                    showName(tx+(i-(#a+1)/2)*space,ty+rise,c,cfg.size,48)
+                end
+            else showName(tx,ty,lineText,cfg.size,434) end
+        else
+            local face=cfg.style==0 and lineText:find("[\128-\255]") and "Segoe UI Emoji" or nil
+            showName(tx,ty,lineText,active==0 and 21 or cfg.size,438,face)
+        end
+        rect(282,291,660,3,C.edge)
+        rect(282,291,660*clamp(state.elapsed/state.length,0,1),3,accent())
+    end
+    -- Window visibility and position are independent of animation settings.
+    -- Insert is read once per frame. Holding a key never repeats a toggle.
+    local native,window,restore
+    local INSERT=type(KEY_INSERT)=="number" and KEY_INSERT or 0x2D
+    local MOUSE_LEFT=1
+    local insertKey,mouseKey={},{}
+    local function query(fn,code)
+        if type(fn)~="function" then return nil end
+        local ok,result=pcall(fn,code)
+        if not ok then return nil end
+        if type(result)=="number" then return result~=0 end
+        if type(result)=="boolean" then return result end
+        return nil
+    end
+    local function readButton(code,cache)
+        if not input then return false,false,false,false end
+        local down=query(input.IsButtonDown,code)
+        if down~=nil then
+            local edge=down and not cache.down
+            cache.down=down
+            return down,edge,true,true
+        end
+        local tap=query(input.IsButtonPressed,code)
+        if tap==nil then return false,false,false,false end
+        local released=query(input.IsButtonReleased,code)
+        if released~=nil then
+            local edge=tap and not cache.down
+            if tap then cache.down=true end
+            if released then cache.down=false end
+            return cache.down or false,edge,true,true
+        end
+        -- Some hosts report only the press pulse. Support click-to-place there.
+        local edge=tap and not cache.pulse
+        cache.pulse=tap
+        return tap,edge,false,true
+    end
+    local function openPanel(yes,minimized)
+        state.open=yes
+        state.minimized=not yes and minimized==true
+        state.drag=nil
+        state.lastTab=nil
+        state.ignoreClick=yes
+        mouseKey={}
+        state.previous=clock()
+        pressed=false
+        if window then
+            window:SetActive(yes)
+        elseif native then
+            for k,v in pairs(native) do
+                if v.SetInvisible then v:SetInvisible(not yes) end
+            end
+            if restore and restore.SetInvisible then restore:SetInvisible(yes) end
+        end
+    end
+    local function bar(t)
+        santa(23,11,3)
+        label(84,35,"makia lua",29,C.bright,true)
+        rect(236,24,1,27,C.edge)
+        label(251,29,"CHRISTMAS",12,C.gold,true)
+        label(251,45,"EDITION",12,C.muted,true)
+        garland(t)
+        local hint=state.holdMouse and "Drag title bar to move" or "Click title bar, then click to place"
+        if state.drag then hint=state.holdMouse and "Release to place" or "Click to place" end
+        if state.hasInsert then hint=hint.."     /     Insert to toggle" end
+        label(580,58,hint,12,state.drag and accent() or C.muted,false,"center",nil,450)
+        label(885,36,"LOCAL",13,C.mint,true,"right")
+        if button(902,19,40,33,"-") then openPanel(false,true) end
+        rect(18,69,924,1,state.drag and accent() or C.edge)
+    end
+    -- Optional badge only when using the minus button. Insert always hides everything.
+    local function overlay(s)
+        if cfg.spot==0 or cfg.effect==0 then return end
+        local x=cfg.spot==2 and 24 or sw/2
+        local y=cfg.spot==3 and sh-52 or 43
+        local face=cfg.style==0 and s:find("[\128-\255]") and "Segoe UI Emoji" or
+            (cfg.font==1 and "Consolas" or "Segoe UI")
+        font(cfg.size,true,face)
+        local w,h=draw.GetTextSize(s)
+        w=min(w,sw-64)
+        if cfg.spot==2 then x=x+w/2 end
+        block(x-w/2-10,y-h/2-6,w+20,h+12,C.bg,230)
+        label(x,y,s,cfg.size,C.bright,true,"center",face,sw-64)
+        rect(x-w/2-8,y+h/2+4,(w+16)*state.elapsed/state.length,2,accent())
+    end
+    local function pointer()
+        local a,b=input.GetMousePos()
+        if type(a)=="table" then a,b=a.x or a[1],a.y or a[2] end
+        local down,edge,held,valid=readButton(MOUSE_LEFT,mouseKey)
+        if not valid then error("Mouse input unavailable") end
+        state.holdMouse=held
+        pressed=edge and not state.ignoreClick
+        state.ignoreClick=false
+        if type(a)~="number" or type(b)~="number" then
+            pressed=false
+            state.drag=nil
+            return -1,-1,false
+        end
+        return a,b,down
+    end
+    local function locate(a,b,down)
+        -- Retain a margin for dragging even on short displays.
+        S=min(1.25,sw*0.90/W,sh*0.82/H)
+        local margin=7
+        local spanX=max(0,sw-iround(W*S)-margin*2)
+        local spanY=max(0,sh-iround(H*S)-margin*2)
+        if sw~=state.oldWidth or sh~=state.oldHeight then
+            state.oldWidth,state.oldHeight=sw,sh
+            state.drag=nil
+        end
+        X=margin+iround((state.xPart or 0.5)*spanX)
+        Y=margin+iround((state.yPart or 0.5)*spanY)
+        mx,my=(a-X)/S,(b-Y)/S
+        if not state.drag and clicked(0,0,895,69) then
+            state.drag={dx=a-X,dy=b-Y}
+        end
+        if state.drag then
+            local drop=(state.holdMouse and not down) or (not state.holdMouse and pressed)
+            if down or not state.holdMouse then
+                X=clamp(iround(a-state.drag.dx),margin,margin+spanX)
+                Y=clamp(iround(b-state.drag.dy),margin,margin+spanY)
+                if spanX>0 then state.xPart=(X-margin)/spanX end
+                if spanY>0 then state.yPart=(Y-margin)/spanY end
+            end
+            pressed=false
+            mx,my=-100,-100
+            if drop then state.drag=nil end
+        end
+    end
+    local function canvas(now)
+        sw,sh=draw.GetScreenSize()
+        if not sw or not sh or sw<80 or sh<80 then return end
+        local a,b,down=pointer()
+        locate(a,b,down)
+        lastColor=nil
+        -- Use the frame already advanced by continuousUpdate, so the timeline
+        -- is never double-advanced and drawing never blocks name changing.
+        local s,phase=state.frameText,state.framePhase
+        block(-5,-5,W+10,H+10,0x020507,95)
+        block(-1,-1,W+2,H+2,0x395458)
+        block(0,0,W,H,C.bg)
+        bar(now)
+        if not state.open then return end
+        hero(now,s,phase)
+        nav()
+        transport()
+        controls(s)
+    end
+    local function hidden(now)
+        local badge=state.minimized and cfg.spot~=0 and cfg.effect~=0
+        local emergency=not native and not state.hasInsert
+        -- Do NOT set state.previous=now here. That was the old bug: it froze
+        -- the timeline whenever the menu was hidden, stopping all name changes.
+        -- continuousUpdate already manages state.previous correctly.
+        if not (badge or emergency) then return end
+        if not (draw and draw.GetScreenSize and draw.GetTextSize and draw.FilledRect and draw.Text and draw.Color) then return end
+        sw,sh=draw.GetScreenSize()
+        if not sw or not sh or sw<80 or sh<80 then return end
+        X,Y,S=0,0,1
+        lastColor=nil
+        if badge then
+            local s=state.frameText
+            overlay(s)
+        end
+        if emergency then
+            mx,my=pointer()
+            if button(15,sh-49,124,34,"makia lua",true) then openPanel(true) end
+        end
+    end
+
+    -- If pointer drawing is unavailable, expose just one native selector.
+    local function nativeForm()
+        if native then return end
+        assert(gui and gui.Reference,"Native controls unavailable")
+        local root=gui.Reference("Miscellaneous","Features")
+        local p=root
+        if gui.Window and gui.Groupbox and gui.Button then
+            local good=pcall(function()
+                window=gui.Window("makia.local3.win","makia lua",80,55,448,650)
+                p=gui.Groupbox(window,"Christmas edition  /  Local preview",12,12,422,0)
+                assert(p and window and window.SetActive)
+                window:SetActive(true)
+                restore=gui.Button(root,"makia lua",function() openPanel(true) end)
+            end)
+            if not good then
+                if window then pcall(function() window:SetActive(false) end) end
+                p,window=root,nil
+            end
+        end
+        local ui={}
+        local prefix="makia.local3."
+        local unpackList=table.unpack or unpack
+        local modes={}
+        for i=0,21 do modes[i+1]=number(i).." - "..titles[i] end
+        ui.effect=gui.Combobox(p,prefix.."effect","makia lua",unpackList(modes))
+        ui.tab=gui.Combobox(p,prefix.."tab","Settings","General","Timing","Style","Airplane","Rebuild","Server","Preview")
+        for _,page in ipairs(pages) do
+            for i=2,#page do
+                local k=page[i]
+                if not ui[k] then
+                    if choices[k] then
+                        local id=k=="spot" and "minBadgeV2" or k
+                        ui[k]=gui.Combobox(p,prefix..id,names[k],unpackList(choices[k]))
+                    elseif ranges[k] then
+                        local r=ranges[k]
+                        ui[k]=gui.Slider(p,prefix..k,names[k],cfg[k],r[1],r[2],r[3])
+                    else ui[k]=gui.Editbox(p,prefix..k,names[k]) end
+                end
+            end
+        end
+        if ui.style.SetValue then pcall(function() ui.style:SetValue(1) end) end
+        if ui.effect.SetValue and ui.effect:GetValue()==0 then
+            pcall(function() ui.effect:SetValue(7) end)
+        end
+        if gui.Button then
+            ui.reset=gui.Button(p,"Restart",function()
+                if ui.pause.SetValue then ui.pause:SetValue(0) end
+                restart()
+            end)
+            ui.hide=gui.Button(p,"Minimize",function() openPanel(false,true) end)
+            if not window then
+                restore=gui.Button(root,"Show makia lua",function() openPanel(true) end)
+                if restore and restore.SetInvisible then restore:SetInvisible(true) end
+            end
+        end
+        if gui.Button then
+            ui.applyLan=gui.Button(p,"Apply to scoreboard",function() serverAction("apply") end)
+            ui.pauseLan=gui.Button(p,"Pause server FX",function() serverAction("pause") end)
+            ui.resumeLan=gui.Button(p,"Resume FX",function() serverAction("resume") end)
+            ui.checkLan=gui.Button(p,"Check server",function() serverAction("status") end)
+            ui.stopLan=gui.Button(p,"Stop and restore name",function() serverAction("off") end)
+            ui.printLan=gui.Button(p,"Print command",function() serverAction("print") end)
+        end
+        if gui.Text then ui.live=gui.Text(p,"Local display") end
+        native=ui
+        state.lastTab=nil
+        state.open=true
+        state.drag=nil
+    end
+    local function drawNative(now)
+        local tab=clamp(floor(tonumber(native.tab:GetValue()) or 0)+1,1,#pages)
+        cfg.effect=clamp(floor(tonumber(native.effect:GetValue()) or 0),0,21)
+        classic.refresh()
+        local visible={}
+        if not pages[tab] then tab=1 end
+        for i=2,#pages[tab] do visible[pages[tab][i]]=true end
+        if tab==1 then
+            visible.text=classic.visible.text
+            visible.place=cfg.effect>6
+            visible.tagDelay=classic.visible.tagDelay
+        elseif tab==6 then
+            visible.tagDelay=false
+        end
+        for k,v in pairs(native) do
+            if k:match("Lan$") and v.SetInvisible and state.lastTab~=tab then
+                v:SetInvisible(tab~=6)
+            end
+            if names[k] then
+                if (state.lastTab~=tab or state.lastMode~=cfg.effect) and v.SetInvisible then
+                    v:SetInvisible(not visible[k])
+                end
+                if choices[k] then
+                    cfg[k]=clamp(floor(tonumber(v:GetValue()) or 0),0,#choices[k]-1)
+                elseif ranges[k] then
+                    local r=ranges[k]
+                    cfg[k]=clamp(tonumber(v:GetValue()) or cfg[k],r[1],r[2])
+                else
+                    local raw=v:GetString() or ""
+                    cfg[k]=k=="order" and raw:sub(1,96) or table.concat(split(raw))
+                end
+            end
+        end
+        state.lastTab,state.lastMode=tab,cfg.effect
+        -- Use the frame already advanced by continuousUpdate.
+        local s=state.frameText
+        if tab==7 then s="Local sample   |   "..s end
+        if native.live and native.live.SetText and s~=state.caption then
+            native.live:SetText(s)
+            state.caption=s
+        end
+    end
+    local custom=draw and draw.FilledRect and draw.Color and draw.Text and draw.GetTextSize and
+        draw.GetScreenSize and input and input.GetMousePos and (input.IsButtonDown or input.IsButtonPressed)
+    if not custom then nativeForm() end
+    local function frame()
+        local now=clock()
+        local _,toggle,_,available=readButton(INSERT,insertKey)
+        state.hasInsert=available
+        if toggle then openPanel(not state.open,false) end
+        -- ALWAYS advance the timeline and apply the game name, even when the
+        -- menu is closed. This is the core fix: name changing never stops.
+        continuousUpdate(now)
+        if not state.open then hidden(now)
+        elseif native then drawNative(now)
+        else canvas(now) end
+    end
+    local function onDraw()
+        if state.closed or state.failed then return end
+        local ok,why=pcall(frame)
+        if not ok then
+            if not native then
+                local ready,why2=pcall(nativeForm)
+                if ready then
+                    print("[makia lua] Using the compact interface.")
+                    return
+                end
+                why=tostring(why).." / "..tostring(why2)
+            end
+            state.failed=true
+            print("[makia lua] Local UI stopped: "..tostring(why))
+        end
+    end
+    callbacks.Register("Draw",onDraw)
+    callbacks.Register("Unload",function()
+        state.closed=true
+        classic.close()
+        if window then pcall(function() window:SetActive(false) end) end
+        state.drag=nil
+        state.frames,fonts=nil,{}
+    end)
+end
+local ok,err=pcall(start)
+if not ok then print("[makia lua] "..tostring(err)) end
+end
